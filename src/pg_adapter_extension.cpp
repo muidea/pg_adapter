@@ -1,12 +1,11 @@
-#define DUCKDB_EXTENSION_MAIN
-
+#define DUCKDB_BUILD_LOADABLE_EXTENSION
 #include "pg_adapter_extension.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/function/scalar_function.hpp"
-#include "duckdb/main/extension_util.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -38,38 +37,38 @@ inline void PGAdapterScalarFun(DataChunk &args, ExpressionState &state, Vector &
 	});
 }
 
-static void LoadInternal(DatabaseInstance &instance) {
+static void LoadInternal(ExtensionLoader &loader) {
 	auto pg_adapter_scalar_function =
 	    ScalarFunction("pg_adapter", {LogicalType::VARCHAR}, LogicalType::VARCHAR, PGAdapterScalarFun);
 	pg_adapter_scalar_function.stability = FunctionStability::CONSISTENT;
-	ExtensionUtil::RegisterFunction(instance, pg_adapter_scalar_function);
+	loader.RegisterFunction(pg_adapter_scalar_function);
 
 	auto set_config_scalar_function =
 	    ScalarFunction("set_config", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN},
 	                   LogicalType::VARCHAR, setConfigScalarFun);
 	set_config_scalar_function.stability = FunctionStability::CONSISTENT;
-	ExtensionUtil::RegisterFunction(instance, set_config_scalar_function);
+	loader.RegisterFunction(set_config_scalar_function);
 
 	auto pg_encoding_to_char_scalar_function =
 	ScalarFunction("pg_encoding_to_char", {LogicalType::INTEGER},
 					LogicalType::VARCHAR, pgEncodingToCharScalarFun);
 	pg_encoding_to_char_scalar_function.stability = FunctionStability::CONSISTENT;
-	ExtensionUtil::RegisterFunction(instance, pg_encoding_to_char_scalar_function);
+	loader.RegisterFunction(pg_encoding_to_char_scalar_function);
 
 	auto pg_tablespace_location_scalar_function =
 	ScalarFunction("pg_tablespace_location", {LogicalType::INTEGER},
 					LogicalType::VARCHAR, pgTablespaceLocationScalarFun);
 	pg_tablespace_location_scalar_function.stability = FunctionStability::CONSISTENT;
-	ExtensionUtil::RegisterFunction(instance, pg_tablespace_location_scalar_function);
+	loader.RegisterFunction(pg_tablespace_location_scalar_function);
 
 	auto pg_show_all_settings_table_function = TableFunction("pg_show_all_settings", {}, pgShowAllSettingsFunction, PgShowAllSettingsBind,
 	                                    PgShowAllSettingsInit);
 	//pg_show_all_settings_table_function.stability = FunctionStability::CONSISTENT;
-	ExtensionUtil::RegisterFunction(instance, pg_show_all_settings_table_function);
+	loader.RegisterFunction(pg_show_all_settings_table_function);
 }
 
-void PgAdapterExtension::Load(DuckDB &db) {
-	LoadInternal(*db.instance);
+void PgAdapterExtension::Load(ExtensionLoader &loader) {
+	LoadInternal(loader);
 }
 
 std::string PgAdapterExtension::Name() {
@@ -88,16 +87,8 @@ std::string PgAdapterExtension::Version() const {
 
 extern "C" {
 
-DUCKDB_EXTENSION_API void pg_adapter_init(duckdb::DatabaseInstance &db) {
-	duckdb::DuckDB db_wrapper(db);
-	db_wrapper.LoadExtension<duckdb::PgAdapterExtension>();
+DUCKDB_CPP_EXTENSION_ENTRY(pg_adapter, loader) {
+	LoadInternal(loader);
 }
 
-DUCKDB_EXTENSION_API const char *pg_adapter_version() {
-	return duckdb::DuckDB::LibraryVersion();
 }
-}
-
-#ifndef DUCKDB_EXTENSION_MAIN
-#error DUCKDB_EXTENSION_MAIN not defined
-#endif
