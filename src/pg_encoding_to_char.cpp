@@ -45,7 +45,7 @@ void pgEncodingToCharScalarFun(DataChunk &args, ExpressionState &state, Vector &
     }
 
     auto &args0_vector = args.data[0];
-    auto val0 = args0_vector.GetValue(0).GetValue<int8_t>();
+    auto val0 = args0_vector.GetValue(0).GetValue<int32_t>();
     auto result_data = FlatVector::GetData<string_t>(result);
 	switch (val0)
 	{

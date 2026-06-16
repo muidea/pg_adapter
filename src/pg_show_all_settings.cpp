@@ -131,7 +131,7 @@ void pgShowAllSettingsFunction(ClientContext &context, TableFunctionInput &input
 	auto boot_val_vector = FlatVector::GetData<string_t>(output.data[12]);
 	auto reset_val_vector = FlatVector::GetData<string_t>(output.data[13]);
 	auto sourcefile_vector = FlatVector::GetData<string_t>(output.data[14]);
-	auto sourceline_vector = FlatVector::GetData<int8_t>(output.data[15]);
+	auto sourceline_vector = FlatVector::GetData<int32_t>(output.data[15]);
 	auto pending_restart_vector = FlatVector::GetData<string_t>(output.data[16]);
 
 	name_vector[0] = "bytea_output";
