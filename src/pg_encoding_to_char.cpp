@@ -39,28 +39,26 @@ void pgEncodingToCharScalarFun(DataChunk &args, ExpressionState &state, Vector &
 */
 
 void pgEncodingToCharScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-    // Validate input arguments
-    if (args.size() < 1) {
-        throw std::runtime_error("Insufficient arguments for pgEncodingToCharScalarFun");
-    }
-
-    auto &args0_vector = args.data[0];
-    auto val0 = args0_vector.GetValue(0).GetValue<int32_t>();
-    auto result_data = FlatVector::GetData<string_t>(result);
-	switch (val0)
-	{
-		case 0:
-			result_data[0] = StringVector::AddString(result, "SQL_ASCII");
-			break;
-		case 6:
-			result_data[0] = StringVector::AddString(result, "UTF8");
-			break;
-		case 8:
-			result_data[0] = StringVector::AddString(result, "LATIN1");
-			break;
-		default:
-			result_data[0] = StringVector::AddString(result, "UNKNOWN");
-	}
+	// DuckDB invokes scalar functions with a vector of rows.  The adapter only
+	// needs mock encoding names, but it must populate every output row; writing
+	// only result[0] leaves invalid string_t values that can crash later operators
+	// such as ORDER BY.
+	UnaryExecutor::Execute<int32_t, string_t>(args.data[0], result, args.size(),
+	                                          [&](int32_t encoding) {
+			const char *name = "UNKNOWN";
+			switch (encoding) {
+			case 0:
+				name = "SQL_ASCII";
+				break;
+			case 6:
+				name = "UTF8";
+				break;
+			case 8:
+				name = "LATIN1";
+				break;
+			}
+			return StringVector::AddString(result, name);
+		});
 }
 
 
