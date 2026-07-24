@@ -8,6 +8,8 @@ add_library(
   pg_tablespace_location.cpp
   set_config.cpp)
 
+target_include_directories(pg_ext_library PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:pg_ext_library>
     PARENT_SCOPE)
