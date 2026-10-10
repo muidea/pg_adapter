@@ -8,6 +8,11 @@ add_library(
   pg_tablespace_location.cpp
   set_config.cpp)
 
+if(PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL)
+  target_sources(pg_ext_library PRIVATE pg_bind_mutation.cpp)
+  target_compile_definitions(pg_ext_library PRIVATE PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL)
+endif()
+
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:pg_ext_library>
     PARENT_SCOPE)

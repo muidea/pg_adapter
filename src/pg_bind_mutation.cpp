@@ -1,0 +1,436 @@
+// Experimental v2 native binder probe, deliberately excluded from normal builds.
+// It exports pre-optimizer bound expressions, never creates a physical DML plan
+// or evaluates expressions. These facts are not a production capability stamp.
+#include "duckdb.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/bound_statement.hpp"
+#include "duckdb/planner/bound_parameter_map.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_parameter_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+
+namespace duckdb {
+
+static string QuoteJSON(const string &value) {
+	static const char hex[] = "0123456789abcdef";
+	string result = "\"";
+	for (unsigned char c : value) {
+		if (c == '"' || c == '\\') { result += '\\'; result += c; }
+		else if (c < 32) { result += "\\u00"; result += hex[c >> 4]; result += hex[c & 15]; }
+		else { result += c; }
+	}
+	return result + "\"";
+}
+
+static bool SupportedType(const LogicalType &type) {
+	if (type.HasAlias()) { return false; }
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::SQLNULL: return true;
+	default: return false;
+	}
+}
+
+static void Reject() {
+	throw BinderException("mutation binding probe does not support this shape or type");
+}
+
+static bool SupportedParsedCast(const LogicalType &type) {
+	if (type.id() != LogicalTypeId::UNBOUND) { return SupportedType(type); }
+	auto &parsed = *UnboundType::GetTypeExpression(type);
+	if (parsed.GetExpressionClass() != ExpressionClass::TYPE) { return false; }
+	auto &expr = parsed.Cast<TypeExpression>();
+	if (!expr.GetCatalog().empty() || !expr.GetSchema().empty() || !expr.GetChildren().empty()) { return false; }
+	auto name = StringUtil::Upper(expr.GetTypeName());
+	return name == "BOOLEAN" || name == "SMALLINT" || name == "INTEGER" || name == "BIGINT" || name == "VARCHAR";
+}
+
+// Restrict the parsed source BEFORE invoking any bind callbacks. No functions,
+// macros, SELECT sources, CTEs, DEFAULT, subqueries or RETURNING.
+static bool SupportedComparison(ExpressionType type) {
+	return type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOTEQUAL ||
+	       type == ExpressionType::COMPARE_LESSTHAN || type == ExpressionType::COMPARE_GREATERTHAN ||
+	       type == ExpressionType::COMPARE_LESSTHANOREQUALTO || type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+}
+
+static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool columns = false,
+                             bool predicate = false, idx_t depth = 0) {
+	if (++nodes > 16384 || depth > 64) { Reject(); }
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) { return; }
+	if (expr.GetExpressionClass() == ExpressionClass::PARAMETER) { return; }
+	if (columns && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) { return; }
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast = expr.Cast<CastExpression>();
+		if (cast.try_cast || !SupportedParsedCast(cast.cast_type)) { Reject(); }
+		CheckParsedValue(*cast.child, nodes, columns, predicate, depth + 1);
+		return;
+	}
+	if (predicate && expr.GetExpressionClass() == ExpressionClass::COMPARISON) {
+		auto &comparison = expr.Cast<ComparisonExpression>();
+		if (!SupportedComparison(comparison.GetExpressionType())) { Reject(); }
+		CheckParsedValue(*comparison.left, nodes, true, true, depth + 1);
+		CheckParsedValue(*comparison.right, nodes, true, true, depth + 1);
+		return;
+	}
+	if (predicate && expr.GetExpressionClass() == ExpressionClass::CONJUNCTION) {
+		auto &conjunction = expr.Cast<ConjunctionExpression>();
+		if (conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_AND &&
+		    conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_OR) { Reject(); }
+		for (auto &child : conjunction.children) { CheckParsedValue(*child, nodes, true, true, depth + 1); }
+		return;
+	}
+	Reject();
+}
+
+struct ExportBudget {
+	idx_t nodes = 0;
+	void Check(idx_t depth) {
+		if (++nodes > 16384 || depth > 64) { Reject(); }
+	}
+};
+
+// Do not repair unresolved native parameter facts from syntax or values.
+// Each occurrence and its shared native parameter specification must agree.
+static LogicalType ExportType(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_PARAMETER) {
+		auto &parameter = expr.Cast<BoundParameterExpression>();
+		if (!parameter.parameter_data || expr.return_type != parameter.parameter_data->return_type ||
+		    expr.return_type.id() == LogicalTypeId::SQLNULL) { Reject(); }
+	}
+	if (!SupportedType(expr.return_type)) { Reject(); }
+	return expr.return_type;
+}
+
+static string ExportExpression(const Expression &expr, ExportBudget &budget, idx_t depth) {
+	budget.Check(depth);
+	auto effective_type = ExportType(expr);
+	string result = "{\"type\":" + QuoteJSON(effective_type.ToString());
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT: {
+		auto &value = expr.Cast<BoundConstantExpression>().value;
+		result += ",\"kind\":\"constant\",\"is_null\":" + string(value.IsNull() ? "true" : "false");
+		// Typed scalar text is lossless for the accepted integer/boolean/string
+		// subset. It is payload, never logged or interpreted as generated SQL.
+		if (!value.IsNull()) { result += ",\"value\":" + QuoteJSON(value.ToString()); }
+		break;
+	}
+	case ExpressionClass::BOUND_CAST: {
+		auto &cast = expr.Cast<BoundCastExpression>();
+		if (cast.try_cast) { Reject(); }
+		result += ",\"kind\":\"cast\",\"source_type\":" + QuoteJSON(ExportType(*cast.child).ToString());
+		result += ",\"child\":" + ExportExpression(*cast.child, budget, depth + 1);
+		break;
+	}
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		auto &column = expr.Cast<BoundColumnRefExpression>();
+		if (column.depth != 0) { Reject(); }
+		result += ",\"kind\":\"column_binding\",\"table_index\":" + std::to_string(column.binding.table_index);
+		result += ",\"column_index\":" + std::to_string(column.binding.column_index);
+		break;
+	}
+	case ExpressionClass::BOUND_PARAMETER: {
+		result += ",\"kind\":\"parameter\",\"identifier\":" + QuoteJSON(expr.Cast<BoundParameterExpression>().identifier);
+		break;
+	}
+	case ExpressionClass::BOUND_COMPARISON: {
+		auto &comparison = expr.Cast<BoundComparisonExpression>();
+		if (!SupportedComparison(comparison.GetExpressionType())) { Reject(); }
+		result += ",\"kind\":\"comparison\",\"operator\":" + QuoteJSON(ExpressionTypeToOperator(comparison.GetExpressionType()));
+		result += ",\"arguments\":[" + ExportExpression(*comparison.left, budget, depth + 1) + "," + ExportExpression(*comparison.right, budget, depth + 1) + "]";
+		break;
+	}
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		auto &conjunction = expr.Cast<BoundConjunctionExpression>();
+		result += ",\"kind\":\"conjunction\",\"operator\":" + QuoteJSON(ExpressionTypeToOperator(conjunction.GetExpressionType())) + ",\"arguments\":[";
+		bool first = true;
+		for (auto &child : conjunction.children) {
+			if (!first) { result += ","; } first = false;
+			result += ExportExpression(*child, budget, depth + 1);
+		}
+		result += "]";
+		break;
+	}
+	default: Reject();
+	}
+	return result + "}";
+}
+
+static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, ExportBudget &budget, idx_t depth) {
+	budget.Check(depth);
+	if (op.type != LogicalOperatorType::LOGICAL_INSERT && op.type != LogicalOperatorType::LOGICAL_PROJECTION &&
+	    op.type != LogicalOperatorType::LOGICAL_EXPRESSION_GET && op.type != LogicalOperatorType::LOGICAL_DUMMY_SCAN &&
+	    op.type != LogicalOperatorType::LOGICAL_UPDATE && op.type != LogicalOperatorType::LOGICAL_DELETE &&
+	    op.type != LogicalOperatorType::LOGICAL_GET && op.type != LogicalOperatorType::LOGICAL_FILTER) {
+		Reject();
+	}
+	string result = "{\"operator\":" + QuoteJSON(LogicalOperatorToString(op.type)) + ",\"expressions\":[";
+	bool first = true;
+	for (auto &expr : op.expressions) {
+		if (!first) { result += ","; } first = false;
+		result += ExportExpression(*expr, budget, depth + 1);
+	}
+	result += "]";
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		result += ",\"table_index\":" + std::to_string(op.Cast<LogicalProjection>().table_index);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_UPDATE) {
+		auto &update = op.Cast<LogicalUpdate>();
+		if (&update.table != &target || update.return_chunk) { Reject(); }
+		result += ",\"table_index\":" + std::to_string(update.table_index) + ",\"update_is_del_and_insert\":" + string(update.update_is_del_and_insert ? "true" : "false") + ",\"write_columns\":[";
+		first = true;
+		for (auto column : update.columns) {
+			if (!first) { result += ","; } first = false;
+			result += std::to_string(column.index);
+		}
+		result += "]";
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_DELETE) {
+		auto &del = op.Cast<LogicalDelete>();
+		if (&del.table != &target || del.return_chunk) { Reject(); }
+		result += ",\"table_index\":" + std::to_string(del.table_index);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		if (get.GetTable().get() != &target || !get.children.empty()) { Reject(); }
+		result += ",\"table_index\":" + std::to_string(get.table_index) + ",\"scan_columns\":[";
+		first = true;
+		for (auto &column : get.GetColumnIds()) {
+			if (column.HasChildren() || !SupportedType(get.GetColumnType(column))) { Reject(); }
+			if (!first) { result += ","; } first = false;
+			result += "{\"physical_index\":" + std::to_string(column.GetPrimaryIndex()) + ",\"name\":" + QuoteJSON(get.GetColumnName(column)) + ",\"type\":" + QuoteJSON(get.GetColumnType(column).ToString()) + "}";
+		}
+		result += "]";
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+		auto &get = op.Cast<LogicalExpressionGet>();
+		result += ",\"table_index\":" + std::to_string(get.table_index) + ",\"rows\":[";
+		first = true;
+		for (auto &row : get.expressions) {
+			if (!first) { result += ","; } first = false;
+			result += "[";
+			bool first_value = true;
+			for (auto &expr : row) {
+				if (!first_value) { result += ","; } first_value = false;
+				result += ExportExpression(*expr, budget, depth + 1);
+			}
+			result += "]";
+		}
+		result += "]";
+	}
+	result += ",\"children\":[";
+	first = true;
+	for (auto &child : op.children) {
+		if (!first) { result += ","; } first = false;
+		result += ExportPlan(*child, target, budget, depth + 1);
+	}
+	return result + "]}";
+}
+
+struct MutationProbeData : public TableFunctionData {
+	string document;
+	unique_ptr<FunctionData> Copy() const override {
+		auto result = make_uniq<MutationProbeData>(); result->document = document; return std::move(result);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return document == other.Cast<MutationProbeData>().document;
+	}
+};
+
+static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionBindInput &input,
+                                         vector<LogicalType> &types, vector<string> &names, bool coordinated) {
+	if (input.inputs[0].IsNull()) { Reject(); }
+	auto sql = input.inputs[0].GetValue<string>();
+	if (sql.size() > 1024 * 1024) { Reject(); }
+	Parser parser(context.GetParserOptions());
+	const char *phase = "parse";
+	try {
+		parser.ParseQuery(sql);
+		phase = "shape";
+		if (parser.statements.size() != 1) { Reject(); }
+		auto &stmt = *parser.statements[0];
+		if (stmt.named_param_map.size() > 65535) { Reject(); }
+		for (auto &parameter : stmt.named_param_map) {
+			const auto &id = parameter.first;
+			if (id.empty() || id.size() > 5 || id[0] == '0' || id.find_first_not_of("0123456789") != string::npos ||
+			    std::stoul(id) > stmt.named_param_map.size()) { Reject(); }
+		}
+		string catalog, schema, table_name, operation;
+		vector<string> input_columns;
+		idx_t parsed_nodes = 0;
+		LogicalOperatorType expected_root;
+		if (stmt.type == StatementType::INSERT_STATEMENT) {
+			auto &insert = stmt.Cast<InsertStatement>();
+			auto values = insert.GetValuesList();
+			if (!values || values->values.empty() || values->values.size() > 4096 || insert.columns.empty() ||
+			    insert.on_conflict_info || insert.default_values || !insert.returning_list.empty() || !insert.cte_map.map.empty() ||
+			    insert.column_order != InsertColumnOrder::INSERT_BY_POSITION) { Reject(); }
+			for (auto &row : values->values) {
+				if (context.IsInterrupted()) { Reject(); }
+				for (auto &expr : row) { CheckParsedValue(*expr, parsed_nodes); }
+			}
+			catalog = insert.catalog; schema = insert.schema; table_name = insert.table;
+			input_columns = insert.columns; operation = "INSERT"; expected_root = LogicalOperatorType::LOGICAL_INSERT;
+		} else {
+			TableRef *ref = nullptr;
+			if (stmt.type == StatementType::UPDATE_STATEMENT) {
+				auto &update = stmt.Cast<UpdateStatement>();
+				if (update.from_table || !update.returning_list.empty() || !update.cte_map.map.empty() || !update.set_info ||
+				    update.set_info->columns.empty()) { Reject(); }
+				for (auto &expr : update.set_info->expressions) { CheckParsedValue(*expr, parsed_nodes, true); }
+				if (update.set_info->condition) { CheckParsedValue(*update.set_info->condition, parsed_nodes, true, true); }
+				ref = update.table.get(); input_columns = update.set_info->columns;
+				operation = "UPDATE"; expected_root = LogicalOperatorType::LOGICAL_UPDATE;
+			} else if (stmt.type == StatementType::DELETE_STATEMENT) {
+				auto &del = stmt.Cast<DeleteStatement>();
+				if (!del.using_clauses.empty() || !del.returning_list.empty() || !del.cte_map.map.empty()) { Reject(); }
+				if (del.condition) { CheckParsedValue(*del.condition, parsed_nodes, true, true); }
+				ref = del.table.get(); operation = "DELETE"; expected_root = LogicalOperatorType::LOGICAL_DELETE;
+			} else { Reject(); }
+			if (!ref || ref->type != TableReferenceType::BASE_TABLE) { Reject(); }
+			auto &base = ref->Cast<BaseTableRef>();
+			if (base.at_clause) { Reject(); }
+			catalog = base.catalog_name; schema = base.schema_name; table_name = base.table_name;
+		}
+		// Resolve the target through DuckDB's current catalog/search_path before
+		// binding defaults/constraints. Extra dependencies are deliberately not
+		// accepted by this first diagnostic version.
+		phase = "target";
+		if (coordinated && (catalog.empty() || schema.empty())) { Reject(); }
+		auto &table = Catalog::GetEntry<TableCatalogEntry>(context, catalog, schema, table_name);
+		if (coordinated && table.ParentCatalog().GetCatalogType() != "postgres") { Reject(); }
+		if (table.temporary || table.HasGeneratedColumns() || !table.GetConstraints().empty() ||
+		    (operation == "INSERT" && table.GetColumns().PhysicalColumnCount() != input_columns.size())) { Reject(); }
+		for (auto &column : table.GetColumns().Logical()) {
+			if (column.HasDefaultValue() || !SupportedType(column.Type())) { Reject(); }
+		}
+		phase = "bind";
+		auto binder = Binder::CreateBinder(context);
+		case_insensitive_map_t<BoundParameterData> parameter_data;
+		BoundParameterMap parameters(parameter_data);
+		binder->SetParameters(parameters);
+		auto bound = binder->Bind(stmt);
+		if (context.IsInterrupted()) { Reject(); }
+		if (!bound.plan || bound.plan->type != expected_root) { Reject(); }
+		if (operation == "INSERT") {
+			auto &insert = bound.plan->Cast<LogicalInsert>();
+			if (&insert.table != &table || insert.return_chunk) { Reject(); }
+		}
+		phase = "parameters";
+		if (parameters.GetParameters().size() != stmt.named_param_map.size()) { Reject(); }
+		for (auto &parameter : parameters.GetParameters()) {
+			if (!parameter.second || !SupportedType(parameter.second->return_type) ||
+			    parameter.second->return_type.id() == LogicalTypeId::SQLNULL) { Reject(); }
+		}
+		phase = "export";
+		ExportBudget budget;
+		auto result = make_uniq<MutationProbeData>();
+		result->document = coordinated
+            ? "{\"contract_version\":3,\"purpose\":\"postgres_mutation_binding\",\"execution_eligible\":true,\"qualified_target\":true,\"catalog_type\":\"postgres\","
+            : "{\"contract_version\":2,\"purpose\":\"binding_probe\",\"execution_eligible\":false,";
+		result->document += "\"duckdb_version\":" + QuoteJSON(DuckDB::LibraryVersion()) + ",\"operation\":" + QuoteJSON(operation) + ",\"target\":{";
+		result->document += "\"catalog\":" + QuoteJSON(table.ParentCatalog().GetName()) + ",\"schema\":" + QuoteJSON(table.ParentSchema().name);
+		result->document += ",\"table\":" + QuoteJSON(table.name) + ",\"duckdb_oid\":" + std::to_string(table.oid) + "},\"input_columns\":[";
+		bool first = true;
+		for (auto &column : input_columns) {
+			if (!first) { result->document += ","; } first = false; result->document += QuoteJSON(column);
+		}
+		result->document += "],\"table_columns\":[";
+		first = true;
+		for (auto &column : table.GetColumns().Logical()) {
+			if (!first) { result->document += ","; } first = false;
+			result->document += "{\"name\":" + QuoteJSON(column.Name()) + ",\"type\":" + QuoteJSON(column.Type().ToString()) + "}";
+		}
+		result->document += "]";
+		if (operation == "INSERT") {
+			auto &insert = bound.plan->Cast<LogicalInsert>();
+			result->document += ",\"expected_types\":[";
+			first = true;
+			for (auto &type : insert.expected_types) {
+				if (!first) { result->document += ","; } first = false;
+				result->document += QuoteJSON(type.ToString());
+			}
+			result->document += "],\"column_index_map\":[";
+			first = true;
+			for (auto index : insert.column_index_map) {
+				if (!first) { result->document += ","; } first = false;
+				result->document += std::to_string(index);
+			}
+			result->document += "]";
+		}
+		result->document += ",\"parameters\":[";
+		first = true;
+		for (auto &parameter : parameters.GetParameters()) {
+			if (!SupportedType(parameter.second->return_type)) { Reject(); }
+			if (!first) { result->document += ","; } first = false;
+			result->document += "{\"index\":" + parameter.first + ",\"type\":" + QuoteJSON(parameter.second->return_type.ToString()) + "}";
+		}
+		result->document += "],\"bound_plan\":" + ExportPlan(*bound.plan, table, budget, 0) + "}";
+		if (result->document.size() > 4 * 1024 * 1024) { Reject(); }
+		types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
+		return std::move(result);
+	} catch (const std::exception &) {
+		// Parser/binder errors may include SQL or literal values; keep probe
+		// failures generic rather than forwarding them into protocol logs.
+		throw BinderException(string("mutation binding probe rejected the statement; phase=") + phase);
+	}
+}
+
+static unique_ptr<FunctionData> BindProbe(ClientContext &context, TableFunctionBindInput &input,
+                                         vector<LogicalType> &types, vector<string> &names) {
+    return BindFacts(context, input, types, names, false);
+}
+
+static unique_ptr<FunctionData> BindPostgresMutation(ClientContext &context, TableFunctionBindInput &input,
+                                         vector<LogicalType> &types, vector<string> &names) {
+    return BindFacts(context, input, types, names, true);
+}
+
+struct MutationProbeState : public GlobalTableFunctionState { bool emitted = false; };
+
+static unique_ptr<GlobalTableFunctionState> InitProbe(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<MutationProbeState>();
+}
+
+static void ExecuteProbe(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<MutationProbeState>();
+	if (state.emitted) { return; }
+	state.emitted = true;
+	output.SetValue(0, 0, Value(input.bind_data->Cast<MutationProbeData>().document));
+	output.SetCardinality(1);
+}
+
+void RegisterMutationBindingProbe(ExtensionLoader &loader) {
+	loader.RegisterFunction(TableFunction("pg_bind_mutation_probe", {LogicalType::VARCHAR}, ExecuteProbe, BindProbe, InitProbe));
+	loader.RegisterFunction(TableFunction("pg_bind_postgres_mutation", {LogicalType::VARCHAR}, ExecuteProbe, BindPostgresMutation, InitProbe));
+}
+
+} // namespace duckdb

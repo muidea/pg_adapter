@@ -16,6 +16,10 @@
 
 namespace duckdb {
 
+#ifdef PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL
+extern void RegisterMutationBindingProbe(ExtensionLoader &loader);
+#endif
+
 extern unique_ptr<FunctionData> PgShowAllSettingsBind(ClientContext &context, TableFunctionBindInput &input,
                                                       vector<LogicalType> &return_types, vector<string> &names);
 
@@ -38,6 +42,9 @@ inline void PGAdapterScalarFun(DataChunk &args, ExpressionState &state, Vector &
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
+#ifdef PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL
+	RegisterMutationBindingProbe(loader);
+#endif
 	auto pg_adapter_scalar_function =
 	    ScalarFunction("pg_adapter", {LogicalType::VARCHAR}, LogicalType::VARCHAR, PGAdapterScalarFun);
 	pg_adapter_scalar_function.stability = FunctionStability::CONSISTENT;
