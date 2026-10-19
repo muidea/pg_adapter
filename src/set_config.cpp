@@ -16,12 +16,9 @@ namespace duckdb {
 
 // set_config(setting_name TEXT, new_value TEXT, is_local BOOLEAN) RETURNS TEXT
 void setConfigScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &args1_vector = args.data[1];
-	auto val1 = args1_vector.GetValue(0).GetValue<string>();
-	Vector val(LogicalType::VARCHAR, 1);
-	auto data = FlatVector::GetData<string_t>(val);
-	data[0] = val1;
-	result.Reference(val);
+	TernaryExecutor::Execute<string_t, string_t, bool, string_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t, string_t value, bool) { return StringVector::AddString(result, value); });
 }
 
 

@@ -12,3 +12,15 @@ build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${ALL_OBJECT_FILES})
 # Loadable binary
 target_include_directories(${TARGET_NAME}_loadable_extension
                            PRIVATE include)
+
+option(PG_ADAPTER_BUILD_RESOURCE_TESTS "构建无数据库向量生命周期测试" OFF)
+if(PG_ADAPTER_BUILD_RESOURCE_TESTS)
+  add_executable(pg_adapter_resource_test
+                 test/resource_vector_test.cpp
+                 src/set_config.cpp
+                 src/pg_tablespace_location.cpp)
+  target_include_directories(pg_adapter_resource_test PRIVATE include)
+  target_link_libraries(pg_adapter_resource_test duckdb)
+  enable_testing()
+  add_test(NAME pg_adapter_resource_vector COMMAND pg_adapter_resource_test)
+endif()
