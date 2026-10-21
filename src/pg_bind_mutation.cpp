@@ -415,7 +415,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		if (coordinated && (catalog.empty() || schema.empty())) { Reject(); }
 		auto &table = Catalog::GetEntry<TableCatalogEntry>(context, catalog, schema, table_name);
 		auto product = table.ParentCatalog().GetCatalogType();
-		if (coordinated && product != "postgres" && (!relational || product != "mysql")) { Reject(); }
+		if (coordinated && product != "postgres" && (!relational || (product != "mysql" && product != "sqlserver"))) { Reject(); }
 		if (table.temporary || table.HasGeneratedColumns() ||
 		    (operation == "INSERT" && !coordinated && table.GetColumns().PhysicalColumnCount() != input_columns.size())) { Reject(); }
 		for (auto &constraint : table.GetConstraints()) {
