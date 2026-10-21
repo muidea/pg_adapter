@@ -345,7 +345,8 @@ struct MutationProbeData : public TableFunctionData {
 };
 
 static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionBindInput &input,
-                                         vector<LogicalType> &types, vector<string> &names, bool coordinated) {
+                                         vector<LogicalType> &types, vector<string> &names, bool coordinated,
+                                         bool relational = false) {
 	if (input.inputs[0].IsNull()) { Reject(); }
 	auto sql = input.inputs[0].GetValue<string>();
 	if (sql.size() > 1024 * 1024) { Reject(); }
@@ -413,7 +414,8 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		phase = "target";
 		if (coordinated && (catalog.empty() || schema.empty())) { Reject(); }
 		auto &table = Catalog::GetEntry<TableCatalogEntry>(context, catalog, schema, table_name);
-		if (coordinated && table.ParentCatalog().GetCatalogType() != "postgres") { Reject(); }
+		auto product = table.ParentCatalog().GetCatalogType();
+		if (coordinated && product != "postgres" && (!relational || product != "mysql")) { Reject(); }
 		if (table.temporary || table.HasGeneratedColumns() ||
 		    (operation == "INSERT" && !coordinated && table.GetColumns().PhysicalColumnCount() != input_columns.size())) { Reject(); }
 		for (auto &constraint : table.GetConstraints()) {
@@ -448,7 +450,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		ExportBudget budget;
 		auto result = make_uniq<MutationProbeData>();
 		result->document = coordinated
-            ? "{\"contract_version\":3,\"purpose\":\"postgres_mutation_binding\",\"execution_eligible\":true,\"qualified_target\":true,\"catalog_type\":\"postgres\","
+            ? "{\"contract_version\":3,\"purpose\":" + QuoteJSON(product + "_mutation_binding") + ",\"execution_eligible\":true,\"qualified_target\":true,\"catalog_type\":" + QuoteJSON(product) + ","
             : "{\"contract_version\":2,\"purpose\":\"binding_probe\",\"execution_eligible\":false,";
 		result->document += "\"duckdb_version\":" + QuoteJSON(DuckDB::LibraryVersion()) + ",\"operation\":" + QuoteJSON(operation) + ",\"target\":{";
 		result->document += "\"catalog\":" + QuoteJSON(table.ParentCatalog().GetName()) + ",\"schema\":" + QuoteJSON(table.ParentSchema().name);
@@ -517,6 +519,11 @@ static unique_ptr<FunctionData> BindPostgresMutation(ClientContext &context, Tab
     return BindFacts(context, input, types, names, true);
 }
 
+static unique_ptr<FunctionData> BindRelationalMutation(ClientContext &context, TableFunctionBindInput &input,
+                                         vector<LogicalType> &types, vector<string> &names) {
+    return BindFacts(context, input, types, names, true, true);
+}
+
 struct MutationProbeState : public GlobalTableFunctionState { bool emitted = false; };
 
 static unique_ptr<GlobalTableFunctionState> InitProbe(ClientContext &, TableFunctionInitInput &) {
@@ -537,6 +544,7 @@ void RegisterMutationBindingProbe(ExtensionLoader &loader) {
 	// Versioned entry point lets the guarded-crud-v2 runtime reject old modules
 	// at initialization, before admitting a request against an indexed table.
 	loader.RegisterFunction(TableFunction("pg_bind_postgres_mutation_v2", {LogicalType::VARCHAR}, ExecuteProbe, BindPostgresMutation, InitProbe));
+	loader.RegisterFunction(TableFunction("pg_bind_relational_mutation_v1", {LogicalType::VARCHAR}, ExecuteProbe, BindRelationalMutation, InitProbe));
 }
 
 } // namespace duckdb
