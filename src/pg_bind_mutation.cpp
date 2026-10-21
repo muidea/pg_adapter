@@ -8,6 +8,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
@@ -18,6 +19,8 @@
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
+#include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_statement.hpp"
 #include "duckdb/planner/bound_parameter_map.hpp"
@@ -33,6 +36,8 @@
 #include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 
 namespace duckdb {
 
@@ -50,10 +55,19 @@ static string QuoteJSON(const string &value) {
 static bool SupportedType(const LogicalType &type) {
 	if (type.HasAlias()) { return false; }
 	switch (type.id()) {
+	case LogicalTypeId::DECIMAL:
+		return DecimalType::GetWidth(type) >= 1 && DecimalType::GetWidth(type) <= 38 &&
+		       DecimalType::GetScale(type) <= DecimalType::GetWidth(type);
 	case LogicalTypeId::BOOLEAN:
 	case LogicalTypeId::SMALLINT:
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::SQLNULL: return true;
 	default: return false;
@@ -71,7 +85,9 @@ static bool SupportedParsedCast(const LogicalType &type) {
 	auto &expr = parsed.Cast<TypeExpression>();
 	if (!expr.GetCatalog().empty() || !expr.GetSchema().empty() || !expr.GetChildren().empty()) { return false; }
 	auto name = StringUtil::Upper(expr.GetTypeName());
-	return name == "BOOLEAN" || name == "SMALLINT" || name == "INTEGER" || name == "BIGINT" || name == "VARCHAR";
+	return name == "BOOLEAN" || name == "SMALLINT" || name == "INTEGER" || name == "BIGINT" || name == "VARCHAR" ||
+	       name == "DATE" || name == "TIMESTAMP" || name == "UUID" || name == "TIME" ||
+	       name == "FLOAT" || name == "REAL" || name == "FLOAT4" || name == "DOUBLE" || name == "FLOAT8";
 }
 
 // Restrict the parsed source BEFORE invoking any bind callbacks. No functions,
@@ -80,6 +96,22 @@ static bool SupportedComparison(ExpressionType type) {
 	return type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOTEQUAL ||
 	       type == ExpressionType::COMPARE_LESSTHAN || type == ExpressionType::COMPARE_GREATERTHAN ||
 	       type == ExpressionType::COMPARE_LESSTHANOREQUALTO || type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+}
+
+static bool SupportedUnary(ExpressionType type) {
+	return type == ExpressionType::OPERATOR_NOT || type == ExpressionType::OPERATOR_IS_NULL ||
+	       type == ExpressionType::OPERATOR_IS_NOT_NULL;
+}
+
+static bool SupportedMembership(ExpressionType type) {
+	return type == ExpressionType::COMPARE_IN || type == ExpressionType::COMPARE_NOT_IN;
+}
+
+static string UnaryName(ExpressionType type) {
+	if (type == ExpressionType::OPERATOR_NOT) { return "NOT"; }
+	if (type == ExpressionType::OPERATOR_IS_NULL) { return "IS NULL"; }
+	if (type == ExpressionType::OPERATOR_IS_NOT_NULL) { return "IS NOT NULL"; }
+	Reject(); return "";
 }
 
 static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool columns = false,
@@ -106,6 +138,24 @@ static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool co
 		if (conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_AND &&
 		    conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_OR) { Reject(); }
 		for (auto &child : conjunction.children) { CheckParsedValue(*child, nodes, true, true, depth + 1); }
+		return;
+	}
+	if (predicate && expr.GetExpressionClass() == ExpressionClass::OPERATOR) {
+		auto &op = expr.Cast<OperatorExpression>();
+		if (SupportedMembership(op.GetExpressionType())) {
+			if (op.children.size() < 2 || op.children.size() > 257) { Reject(); }
+			for (auto &child : op.children) { CheckParsedValue(*child, nodes, true, false, depth + 1); }
+		} else {
+			if (!SupportedUnary(op.GetExpressionType()) || op.children.size() != 1) { Reject(); }
+			CheckParsedValue(*op.children[0], nodes, true, true, depth + 1);
+		}
+		return;
+	}
+	if (predicate && expr.GetExpressionClass() == ExpressionClass::BETWEEN) {
+		auto &between = expr.Cast<BetweenExpression>();
+		CheckParsedValue(*between.input, nodes, true, false, depth + 1);
+		CheckParsedValue(*between.lower, nodes, true, false, depth + 1);
+		CheckParsedValue(*between.upper, nodes, true, false, depth + 1);
 		return;
 	}
 	Reject();
@@ -138,8 +188,8 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 	case ExpressionClass::BOUND_CONSTANT: {
 		auto &value = expr.Cast<BoundConstantExpression>().value;
 		result += ",\"kind\":\"constant\",\"is_null\":" + string(value.IsNull() ? "true" : "false");
-		// Typed scalar text is lossless for the accepted integer/boolean/string
-		// subset. It is payload, never logged or interpreted as generated SQL.
+		// Typed scalar text, including shortest round-trip float text, remains
+		// payload, never logged or interpreted as generated SQL.
 		if (!value.IsNull()) { result += ",\"value\":" + QuoteJSON(value.ToString()); }
 		break;
 	}
@@ -177,6 +227,35 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 			result += ExportExpression(*child, budget, depth + 1);
 		}
 		result += "]";
+		break;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		auto &op = expr.Cast<BoundOperatorExpression>();
+		if (SupportedMembership(op.GetExpressionType())) {
+			if (op.children.size() < 2 || op.children.size() > 257) { Reject(); }
+			result += ",\"kind\":\"membership\",\"operator\":";
+			result += QuoteJSON(op.GetExpressionType() == ExpressionType::COMPARE_IN ? "IN" : "NOT IN");
+			result += ",\"arguments\":[";
+			bool first = true;
+			for (auto &child : op.children) {
+				if (!first) { result += ","; } first = false;
+				result += ExportExpression(*child, budget, depth + 1);
+			}
+			result += "]";
+		} else {
+			if (!SupportedUnary(op.GetExpressionType()) || op.children.size() != 1) { Reject(); }
+			result += ",\"kind\":\"unary\",\"operator\":" + QuoteJSON(UnaryName(op.GetExpressionType()));
+			result += ",\"arguments\":[" + ExportExpression(*op.children[0], budget, depth + 1) + "]";
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_BETWEEN: {
+		auto &between = expr.Cast<BoundBetweenExpression>();
+		if (!between.lower_inclusive || !between.upper_inclusive) { Reject(); }
+		result += ",\"kind\":\"between\",\"operator\":\"BETWEEN\",\"arguments\":[";
+		result += ExportExpression(*between.input, budget, depth + 1) + ",";
+		result += ExportExpression(*between.lower, budget, depth + 1) + ",";
+		result += ExportExpression(*between.upper, budget, depth + 1) + "]";
 		break;
 	}
 	default: Reject();
@@ -285,6 +364,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		}
 		string catalog, schema, table_name, operation;
 		vector<string> input_columns;
+		vector<pair<idx_t, idx_t>> default_cells;
 		idx_t parsed_nodes = 0;
 		LogicalOperatorType expected_root;
 		if (stmt.type == StatementType::INSERT_STATEMENT) {
@@ -293,9 +373,16 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			if (!values || values->values.empty() || values->values.size() > 4096 || insert.columns.empty() ||
 			    insert.on_conflict_info || insert.default_values || !insert.returning_list.empty() || !insert.cte_map.map.empty() ||
 			    insert.column_order != InsertColumnOrder::INSERT_BY_POSITION) { Reject(); }
-			for (auto &row : values->values) {
+			for (idx_t row_index = 0; row_index < values->values.size(); row_index++) {
+				auto &row = values->values[row_index];
 				if (context.IsInterrupted()) { Reject(); }
-				for (auto &expr : row) { CheckParsedValue(*expr, parsed_nodes); }
+				for (idx_t input_index = 0; input_index < row.size(); input_index++) {
+					auto &expr = row[input_index];
+					if (expr->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
+						if (!coordinated || ++parsed_nodes > 16384) { Reject(); }
+						default_cells.emplace_back(row_index, input_index);
+					} else { CheckParsedValue(*expr, parsed_nodes); }
+				}
 			}
 			catalog = insert.catalog; schema = insert.schema; table_name = insert.table;
 			input_columns = insert.columns; operation = "INSERT"; expected_root = LogicalOperatorType::LOGICAL_INSERT;
@@ -327,8 +414,15 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		if (coordinated && (catalog.empty() || schema.empty())) { Reject(); }
 		auto &table = Catalog::GetEntry<TableCatalogEntry>(context, catalog, schema, table_name);
 		if (coordinated && table.ParentCatalog().GetCatalogType() != "postgres") { Reject(); }
-		if (table.temporary || table.HasGeneratedColumns() || !table.GetConstraints().empty() ||
-		    (operation == "INSERT" && table.GetColumns().PhysicalColumnCount() != input_columns.size())) { Reject(); }
+		if (table.temporary || table.HasGeneratedColumns() ||
+		    (operation == "INSERT" && !coordinated && table.GetColumns().PhysicalColumnCount() != input_columns.size())) { Reject(); }
+		for (auto &constraint : table.GetConstraints()) {
+			// v2 diagnostic admission stays unchanged. For coordinated v3, the
+			// source snapshot separately certifies ordinary immediate PK/UNIQUE
+			// indexes. Native constraints are bound, never executed or removed.
+			if (!coordinated || (constraint->type != ConstraintType::NOT_NULL &&
+			                     constraint->type != ConstraintType::UNIQUE)) { Reject(); }
+		}
 		for (auto &column : table.GetColumns().Logical()) {
 			if (column.HasDefaultValue() || !SupportedType(column.Type())) { Reject(); }
 		}
@@ -386,6 +480,15 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			}
 			result->document += "]";
 		}
+		if (!default_cells.empty()) {
+			result->document += ",\"default_cells\":[";
+			first = true;
+			for (auto &cell : default_cells) {
+				if (!first) { result->document += ","; } first = false;
+				result->document += "{\"row\":" + std::to_string(cell.first + 1) + ",\"input\":" + std::to_string(cell.second + 1) + "}";
+			}
+			result->document += "]";
+		}
 		result->document += ",\"parameters\":[";
 		first = true;
 		for (auto &parameter : parameters.GetParameters()) {
@@ -431,6 +534,9 @@ static void ExecuteProbe(ClientContext &, TableFunctionInput &input, DataChunk &
 void RegisterMutationBindingProbe(ExtensionLoader &loader) {
 	loader.RegisterFunction(TableFunction("pg_bind_mutation_probe", {LogicalType::VARCHAR}, ExecuteProbe, BindProbe, InitProbe));
 	loader.RegisterFunction(TableFunction("pg_bind_postgres_mutation", {LogicalType::VARCHAR}, ExecuteProbe, BindPostgresMutation, InitProbe));
+	// Versioned entry point lets the guarded-crud-v2 runtime reject old modules
+	// at initialization, before admitting a request against an indexed table.
+	loader.RegisterFunction(TableFunction("pg_bind_postgres_mutation_v2", {LogicalType::VARCHAR}, ExecuteProbe, BindPostgresMutation, InitProbe));
 }
 
 } // namespace duckdb
