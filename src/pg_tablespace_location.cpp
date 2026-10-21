@@ -15,24 +15,9 @@
 namespace duckdb {
 
 // pg_tablespace_location(tablespace_oid OID) RETURNS TEXT
-static string defaultLocation = "";
 void pgTablespaceLocationScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-    // 输入验证：检查是否有参数
-    if (args.size() < 1) {
-        throw std::runtime_error("Invalid input: No tablespace ID provided.");
-    }
-
-    // 获取输入参数
-    auto &args0_vector = args.data[0];
-    // 提取 tablespace ID
-    auto val0 = args0_vector.GetValue(0).GetValue<int32_t>();
-
-    // 查找 tablespace 的位置
-    std::string tablespace_location = defaultLocation;
-
-    // 设置结果向量
-    auto result_data = FlatVector::GetData<string_t>(result);
-    result_data[0] = StringVector::AddString(result, defaultLocation);
+	UnaryExecutor::Execute<int32_t, string_t>(args.data[0], result, args.size(),
+	                                        [&](int32_t) { return StringVector::AddString(result, ""); });
 }
 
 } // namespace duckdb
