@@ -74,9 +74,8 @@ static bool SupportedType(const LogicalType &type) {
 	}
 }
 
-static void Reject() {
-	throw BinderException("mutation binding probe does not support this shape or type");
-}
+struct MutationUnsupported : public std::exception {};
+static void Reject() { throw MutationUnsupported(); }
 
 static bool SupportedParsedCast(const LogicalType &type) {
 	if (type.id() != LogicalTypeId::UNBOUND) { return SupportedType(type); }
@@ -346,7 +345,7 @@ struct MutationProbeData : public TableFunctionData {
 
 static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionBindInput &input,
                                          vector<LogicalType> &types, vector<string> &names, bool coordinated,
-                                         bool relational = false) {
+                                         bool relational = false, bool diagnostics = false) {
 	if (input.inputs[0].IsNull()) { Reject(); }
 	auto sql = input.inputs[0].GetValue<string>();
 	if (sql.size() > 1024 * 1024) { Reject(); }
@@ -425,8 +424,13 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			if (!coordinated || (constraint->type != ConstraintType::NOT_NULL &&
 			                     constraint->type != ConstraintType::UNIQUE)) { Reject(); }
 		}
+		// Untouched types do not participate in UPDATE/DELETE expression
+		// conversion. Keep all columns in the descriptor; every actual scan,
+		// assignment and expression is validated by ExportPlan and by the
+		// source association. INSERT still accounts for every omitted column.
+		auto opaque_columns = coordinated && (product == "postgres" || product == "mysql") && operation != "INSERT";
 		for (auto &column : table.GetColumns().Logical()) {
-			if (column.HasDefaultValue() || !SupportedType(column.Type())) { Reject(); }
+			if (column.HasDefaultValue() || (!opaque_columns && !SupportedType(column.Type()))) { Reject(); }
 		}
 		phase = "bind";
 		auto binder = Binder::CreateBinder(context);
@@ -502,6 +506,14 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		if (result->document.size() > 4 * 1024 * 1024) { Reject(); }
 		types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
 		return std::move(result);
+	} catch (const MutationUnsupported &) {
+        if (diagnostics) {
+            auto result = make_uniq<MutationProbeData>();
+            result->document = R"({"contract_version":1,"purpose":"mutation_capability_rejection","reason":"dialect_not_supported"})";
+            types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
+            return std::move(result);
+        }
+        throw BinderException(string("mutation binding probe rejected the statement; phase=") + phase);
 	} catch (const std::exception &) {
 		// Parser/binder errors may include SQL or literal values; keep probe
 		// failures generic rather than forwarding them into protocol logs.
@@ -522,6 +534,11 @@ static unique_ptr<FunctionData> BindPostgresMutation(ClientContext &context, Tab
 static unique_ptr<FunctionData> BindRelationalMutation(ClientContext &context, TableFunctionBindInput &input,
                                          vector<LogicalType> &types, vector<string> &names) {
     return BindFacts(context, input, types, names, true, true);
+}
+
+static unique_ptr<FunctionData> BindRelationalMutationWithDiagnostics(ClientContext &context, TableFunctionBindInput &input,
+                                         vector<LogicalType> &types, vector<string> &names) {
+    return BindFacts(context, input, types, names, true, true, true);
 }
 
 struct MutationProbeState : public GlobalTableFunctionState { bool emitted = false; };
@@ -545,6 +562,7 @@ void RegisterMutationBindingProbe(ExtensionLoader &loader) {
 	// at initialization, before admitting a request against an indexed table.
 	loader.RegisterFunction(TableFunction("pg_bind_postgres_mutation_v2", {LogicalType::VARCHAR}, ExecuteProbe, BindPostgresMutation, InitProbe));
 	loader.RegisterFunction(TableFunction("pg_bind_relational_mutation_v1", {LogicalType::VARCHAR}, ExecuteProbe, BindRelationalMutation, InitProbe));
+	loader.RegisterFunction(TableFunction("pg_bind_relational_mutation_v2", {LogicalType::VARCHAR}, ExecuteProbe, BindRelationalMutationWithDiagnostics, InitProbe));
 }
 
 } // namespace duckdb
