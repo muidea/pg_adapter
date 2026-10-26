@@ -69,6 +69,7 @@ static bool SupportedType(const LogicalType &type) {
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
 	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
 	case LogicalTypeId::SQLNULL: return true;
 	default: return false;
 	}
@@ -86,7 +87,8 @@ static bool SupportedParsedCast(const LogicalType &type) {
 	auto name = StringUtil::Upper(expr.GetTypeName());
 	return name == "BOOLEAN" || name == "SMALLINT" || name == "INTEGER" || name == "BIGINT" || name == "VARCHAR" ||
 	       name == "DATE" || name == "TIMESTAMP" || name == "UUID" || name == "TIME" ||
-	       name == "FLOAT" || name == "REAL" || name == "FLOAT4" || name == "DOUBLE" || name == "FLOAT8";
+	       name == "FLOAT" || name == "REAL" || name == "FLOAT4" || name == "DOUBLE" || name == "FLOAT8" ||
+	       name == "BLOB" || name == "BYTEA";
 }
 
 // Restrict the parsed source BEFORE invoking any bind callbacks. No functions,
@@ -189,7 +191,16 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		result += ",\"kind\":\"constant\",\"is_null\":" + string(value.IsNull() ? "true" : "false");
 		// Typed scalar text, including shortest round-trip float text, remains
 		// payload, never logged or interpreted as generated SQL.
-		if (!value.IsNull()) { result += ",\"value\":" + QuoteJSON(value.ToString()); }
+		if (!value.IsNull()) {
+			if (effective_type.id() == LogicalTypeId::BLOB) {
+				// BLOB's DuckDB display escapes are not PostgreSQL BYTEA text.
+				// Export the actual bytes in canonical PG hex for the Go codec.
+				static const char hex[] = "0123456789abcdef";
+				string encoded = "\\x";
+				for (unsigned char c : StringValue::Get(value)) { encoded += hex[c >> 4]; encoded += hex[c & 15]; }
+				result += ",\"value\":" + QuoteJSON(encoded);
+			} else { result += ",\"value\":" + QuoteJSON(value.ToString()); }
+		}
 		break;
 	}
 	case ExpressionClass::BOUND_CAST: {
