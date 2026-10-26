@@ -59,6 +59,7 @@ static bool SupportedType(const LogicalType &type) {
 		return DecimalType::GetWidth(type) >= 1 && DecimalType::GetWidth(type) <= 38 &&
 		       DecimalType::GetScale(type) <= DecimalType::GetWidth(type);
 	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::BIGINT:
@@ -88,7 +89,7 @@ static bool SupportedParsedCast(const LogicalType &type) {
 	return name == "BOOLEAN" || name == "SMALLINT" || name == "INTEGER" || name == "BIGINT" || name == "VARCHAR" ||
 	       name == "DATE" || name == "TIMESTAMP" || name == "UUID" || name == "TIME" ||
 	       name == "FLOAT" || name == "REAL" || name == "FLOAT4" || name == "DOUBLE" || name == "FLOAT8" ||
-	       name == "BLOB" || name == "BYTEA";
+	       name == "BLOB" || name == "BYTEA" || name == "TINYINT";
 }
 
 // Restrict the parsed source BEFORE invoking any bind callbacks. No functions,
