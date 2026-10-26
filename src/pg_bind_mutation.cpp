@@ -21,6 +21,8 @@
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_statement.hpp"
 #include "duckdb/planner/bound_parameter_map.hpp"
@@ -38,6 +40,8 @@
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 
 namespace duckdb {
 
@@ -52,8 +56,22 @@ static string QuoteJSON(const string &value) {
 	return result + "\"";
 }
 
+static bool MySQLWideDecimal(const LogicalType &type) {
+	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() ||
+	    StringType::GetCollation(type) != "mysql_exact_decimal") { return false; }
+	const auto &name = type.GetAlias();
+	if (name.find("MYSQL_DECIMAL(") != 0 || name.back() != ')') { return false; }
+	auto parts = StringUtil::Split(name.substr(14, name.size() - 15), ',');
+	if (parts.size() != 2 || parts[0].empty() || parts[1].empty() || parts[0].size() > 2 || parts[1].size() > 2 ||
+	    parts[0].find_first_not_of("0123456789") != string::npos ||
+	    parts[1].find_first_not_of("0123456789") != string::npos) { return false; }
+	auto width = std::stoi(parts[0]), scale = std::stoi(parts[1]);
+	return width > 38 && width <= 65 && scale <= 30 && scale <= width &&
+	       name == "MYSQL_DECIMAL(" + std::to_string(width) + "," + std::to_string(scale) + ")";
+}
+
 static bool SupportedType(const LogicalType &type) {
-	if (type.HasAlias()) { return false; }
+	if (type.HasAlias()) { return MySQLWideDecimal(type); }
 	switch (type.id()) {
 	case LogicalTypeId::DECIMAL:
 		return DecimalType::GetWidth(type) >= 1 && DecimalType::GetWidth(type) <= 38 &&
@@ -122,6 +140,31 @@ static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool co
 	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) { return; }
 	if (expr.GetExpressionClass() == ExpressionClass::PARAMETER) { return; }
 	if (columns && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) { return; }
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &fn = expr.Cast<FunctionExpression>();
+		if (!fn.is_operator || !fn.catalog.empty() || !fn.schema.empty() || fn.distinct || fn.filter ||
+		    (fn.order_bys && !fn.order_bys->orders.empty()) || fn.export_state || fn.children.size() != 2 ||
+		    (fn.function_name != "+" && fn.function_name != "-" && fn.function_name != "*")) { Reject(); }
+		for (auto &child : fn.children) { CheckParsedValue(*child, nodes, columns, predicate, depth + 1); }
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::OPERATOR &&
+	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &op = expr.Cast<OperatorExpression>();
+		if (op.children.size() < 2 || op.children.size() > 64) { Reject(); }
+		for (auto &child : op.children) { CheckParsedValue(*child, nodes, columns, predicate, depth + 1); }
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::CASE) {
+		auto &c = expr.Cast<CaseExpression>();
+		if (c.case_checks.empty() || c.case_checks.size() > 64 || !c.else_expr) { Reject(); }
+		for (auto &check : c.case_checks) {
+			CheckParsedValue(*check.when_expr, nodes, columns, true, depth + 1);
+			CheckParsedValue(*check.then_expr, nodes, columns, predicate, depth + 1);
+		}
+		CheckParsedValue(*c.else_expr, nodes, columns, predicate, depth + 1);
+		return;
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expr.Cast<CastExpression>();
 		if (cast.try_cast || !SupportedParsedCast(cast.cast_type)) { Reject(); }
@@ -182,11 +225,51 @@ static LogicalType ExportType(const Expression &expr) {
 	return expr.return_type;
 }
 
+// The scanner's exact decimal collation injects a key function into bound
+// comparisons. Export its numeric input, never its physical VARCHAR key. Only
+// a scanner-owned wide-decimal input may use this normalization; parsed calls
+// to arbitrary functions remain rejected before binding.
+static const Expression &ComparisonOperand(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) { return expr; }
+	auto &fn = expr.Cast<BoundFunctionExpression>();
+	if (fn.function.name != "mysql_exact_decimal" || fn.children.size() != 1 ||
+	    expr.return_type.id() != LogicalTypeId::VARCHAR) { return expr; }
+	const Expression *input = fn.children[0].get();
+	if (input->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+		auto &cast = input->Cast<BoundCastExpression>();
+		if (cast.try_cast || cast.return_type.id() != LogicalTypeId::VARCHAR || cast.return_type.HasAlias()) { Reject(); }
+		input = cast.child.get();
+	}
+	if (!MySQLWideDecimal(input->return_type)) { Reject(); }
+	return *input;
+}
+
 static string ExportExpression(const Expression &expr, ExportBudget &budget, idx_t depth) {
 	budget.Check(depth);
 	auto effective_type = ExportType(expr);
 	string result = "{\"type\":" + QuoteJSON(effective_type.ToString());
 	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &fn = expr.Cast<BoundFunctionExpression>();
+		auto id = effective_type.id();
+		if ((fn.function.name != "+" && fn.function.name != "-" && fn.function.name != "*") || fn.children.size() != 2 ||
+		    (id != LogicalTypeId::SMALLINT && id != LogicalTypeId::INTEGER && id != LogicalTypeId::BIGINT) ||
+		    ExportType(*fn.children[0]) != effective_type || ExportType(*fn.children[1]) != effective_type) { Reject(); }
+		result += ",\"kind\":\"arithmetic\",\"operator\":" + QuoteJSON(fn.function.name) + ",\"arguments\":[";
+		result += ExportExpression(*fn.children[0], budget, depth + 1) + "," + ExportExpression(*fn.children[1], budget, depth + 1) + "]";
+		break;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		auto &c = expr.Cast<BoundCaseExpression>();
+		if (c.case_checks.empty() || c.case_checks.size() > 64 || !c.else_expr || ExportType(*c.else_expr) != effective_type) { Reject(); }
+		result += ",\"kind\":\"case\",\"arguments\":[";
+		for (auto &check : c.case_checks) {
+			if (ExportType(*check.when_expr).id() != LogicalTypeId::BOOLEAN || ExportType(*check.then_expr) != effective_type) { Reject(); }
+			result += ExportExpression(*check.when_expr, budget, depth + 1) + "," + ExportExpression(*check.then_expr, budget, depth + 1) + ",";
+		}
+		result += ExportExpression(*c.else_expr, budget, depth + 1) + "]";
+		break;
+	}
 	case ExpressionClass::BOUND_CONSTANT: {
 		auto &value = expr.Cast<BoundConstantExpression>().value;
 		result += ",\"kind\":\"constant\",\"is_null\":" + string(value.IsNull() ? "true" : "false");
@@ -226,7 +309,7 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		auto &comparison = expr.Cast<BoundComparisonExpression>();
 		if (!SupportedComparison(comparison.GetExpressionType())) { Reject(); }
 		result += ",\"kind\":\"comparison\",\"operator\":" + QuoteJSON(ExpressionTypeToOperator(comparison.GetExpressionType()));
-		result += ",\"arguments\":[" + ExportExpression(*comparison.left, budget, depth + 1) + "," + ExportExpression(*comparison.right, budget, depth + 1) + "]";
+		result += ",\"arguments\":[" + ExportExpression(ComparisonOperand(*comparison.left), budget, depth + 1) + "," + ExportExpression(ComparisonOperand(*comparison.right), budget, depth + 1) + "]";
 		break;
 	}
 	case ExpressionClass::BOUND_CONJUNCTION: {
@@ -242,7 +325,17 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 	}
 	case ExpressionClass::BOUND_OPERATOR: {
 		auto &op = expr.Cast<BoundOperatorExpression>();
-		if (SupportedMembership(op.GetExpressionType())) {
+		if (op.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+			if (op.children.size() < 2 || op.children.size() > 64) { Reject(); }
+			result += ",\"kind\":\"coalesce\",\"arguments\":[";
+			bool first = true;
+			for (auto &child : op.children) {
+				if (ExportType(*child) != effective_type) { Reject(); }
+				if (!first) { result += ","; } first = false;
+				result += ExportExpression(*child, budget, depth + 1);
+			}
+			result += "]";
+		} else if (SupportedMembership(op.GetExpressionType())) {
 			if (op.children.size() < 2 || op.children.size() > 257) { Reject(); }
 			result += ",\"kind\":\"membership\",\"operator\":";
 			result += QuoteJSON(op.GetExpressionType() == ExpressionType::COMPARE_IN ? "IN" : "NOT IN");
@@ -250,7 +343,7 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 			bool first = true;
 			for (auto &child : op.children) {
 				if (!first) { result += ","; } first = false;
-				result += ExportExpression(*child, budget, depth + 1);
+				result += ExportExpression(ComparisonOperand(*child), budget, depth + 1);
 			}
 			result += "]";
 		} else {
@@ -264,9 +357,9 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		auto &between = expr.Cast<BoundBetweenExpression>();
 		if (!between.lower_inclusive || !between.upper_inclusive) { Reject(); }
 		result += ",\"kind\":\"between\",\"operator\":\"BETWEEN\",\"arguments\":[";
-		result += ExportExpression(*between.input, budget, depth + 1) + ",";
-		result += ExportExpression(*between.lower, budget, depth + 1) + ",";
-		result += ExportExpression(*between.upper, budget, depth + 1) + "]";
+		result += ExportExpression(ComparisonOperand(*between.input), budget, depth + 1) + ",";
+		result += ExportExpression(ComparisonOperand(*between.lower), budget, depth + 1) + ",";
+		result += ExportExpression(ComparisonOperand(*between.upper), budget, depth + 1) + "]";
 		break;
 	}
 	default: Reject();
