@@ -8,6 +8,8 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
@@ -94,8 +96,125 @@ static bool SupportedType(const LogicalType &type) {
 	}
 }
 
-struct MutationUnsupported : public std::exception {};
-static void Reject() { throw MutationUnsupported(); }
+struct MutationUnsupported : public std::exception {
+	const char *rule, *family, *shape;
+	MutationUnsupported(const char *rule, const char *family, const char *shape) : rule(rule), family(family), shape(shape) {}
+};
+static void Reject(const char *rule = "unsupported_node", const char *family = "unknown", const char *shape = "unknown") {
+	throw MutationUnsupported(rule, family, shape);
+}
+static const char *TypeFamily(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN: return "boolean";
+	case LogicalTypeId::TINYINT: case LogicalTypeId::SMALLINT: case LogicalTypeId::INTEGER: case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT: case LogicalTypeId::USMALLINT: case LogicalTypeId::UINTEGER: case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::HUGEINT: case LogicalTypeId::UHUGEINT: return "integer";
+	case LogicalTypeId::DECIMAL: return "decimal";
+	case LogicalTypeId::FLOAT: case LogicalTypeId::DOUBLE: return "float";
+	case LogicalTypeId::VARCHAR: return MySQLWideDecimal(type) ? "decimal" : "text";
+	case LogicalTypeId::BLOB: return "binary";
+	case LogicalTypeId::DATE: case LogicalTypeId::TIME: case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP: case LogicalTypeId::TIMESTAMP_TZ: case LogicalTypeId::INTERVAL: return "temporal";
+	case LogicalTypeId::UUID: return "uuid";
+	case LogicalTypeId::SQLNULL: return "unknown";
+	default: return "complex";
+	}
+}
+
+// Normalize only proven pure literal forms. No expression is evaluated and no
+// original SQL is sent to a source. Location checks distinguish X'AB' from the
+// ordinary text value 'xAB', which DuckDB otherwise represents identically.
+static bool HexBytes(const string &text, string &bytes) {
+	if (text.size() % 2) { return false; }
+	auto nibble = [](unsigned char c) -> int {
+		if (c >= '0' && c <= '9') { return c - '0'; }
+		if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+		if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+		return -1;
+	};
+	for (idx_t i = 0; i < text.size(); i += 2) {
+		auto hi = nibble(text[i]), lo = nibble(text[i + 1]);
+		if (hi < 0 || lo < 0) { return false; }
+		bytes += char((hi << 4) | lo);
+	}
+	return true;
+}
+
+static void NormalizeBinaryLiterals(unique_ptr<ParsedExpression> &expr, const string &sql, idx_t &nodes, idx_t depth = 0, bool mysql_hex = false) {
+	if (++nodes > 16384 || depth > 64) { Reject("budget"); }
+	string encoded;
+	bool binary = false;
+	if (mysql_hex && expr->GetExpressionClass() == ExpressionClass::CONSTANT && expr->query_location.IsValid()) {
+		auto pos = expr->query_location.GetIndex();
+		auto &value = expr->Cast<ConstantExpression>().value;
+		if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR && pos + 2 <= sql.size() &&
+		    (sql[pos] == 'x' || sql[pos] == 'X') && sql[pos + 1] == '\'') {
+			auto end = sql.find('\'', pos + 2);
+			if (end == string::npos) { Reject("expression", "binary", "expression"); }
+			encoded = sql.substr(pos + 2, end - pos - 2);
+			if (StringValue::Get(value) != "x" + encoded) { Reject("expression", "binary", "expression"); }
+			binary = true;
+		}
+	} else if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &fn = expr->Cast<FunctionExpression>();
+		if (fn.function_name == "decode" && fn.catalog.empty() && fn.schema.empty() && !fn.is_operator && !fn.distinct &&
+		    !fn.filter && (!fn.order_bys || fn.order_bys->orders.empty()) && !fn.export_state && fn.children.size() == 2 &&
+		    fn.children[0]->GetExpressionClass() == ExpressionClass::CONSTANT && fn.children[1]->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto &value = fn.children[0]->Cast<ConstantExpression>().value;
+			auto &format = fn.children[1]->Cast<ConstantExpression>().value;
+			if (!value.IsNull() && !format.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
+			    format.type().id() == LogicalTypeId::VARCHAR && StringValue::Get(format) == "hex") {
+				encoded = StringValue::Get(value);
+				binary = true;
+			}
+		}
+	}
+	if (binary) {
+		string bytes;
+		if (!HexBytes(encoded, bytes)) { Reject("expression", "binary", "expression"); }
+		auto replacement = make_uniq<ConstantExpression>(Value::BLOB_RAW(bytes));
+		replacement->query_location = expr->query_location;
+		expr = std::move(replacement);
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+		NormalizeBinaryLiterals(child, sql, nodes, depth + 1, mysql_hex);
+	});
+}
+
+// The parser uses DOUBLE for a bare decimal wider than 38 digits. Recover only
+// the original numeric token associated with that constant AST node, before
+// binding to the scanner-owned exact-decimal alias. Never stringify a rounded
+// floating value or infer a parameter/expression from source text.
+static void NormalizeWideDecimalLiteral(unique_ptr<ParsedExpression> &expr, const LogicalType &target, const string &sql) {
+	if (!MySQLWideDecimal(target) || expr->GetExpressionClass() != ExpressionClass::CONSTANT || !expr->query_location.IsValid()) { return; }
+	auto &value = expr->Cast<ConstantExpression>().value;
+	if (value.IsNull() || value.type().id() != LogicalTypeId::DOUBLE) { return; }
+	auto start = expr->query_location.GetIndex(), end = start;
+	if (end >= sql.size()) { Reject("expression", "decimal", "values"); }
+	if (sql[end] == '-' || sql[end] == '+') { end++; }
+	bool dot = false, digit = false;
+	for (; end < sql.size(); end++) {
+		auto c = sql[end];
+		if (c >= '0' && c <= '9') { digit = true; continue; }
+		if (c == '.' && !dot) { dot = true; continue; }
+		break;
+	}
+	if (!digit || end - start > 76 || (end < sql.size() &&
+	    ((sql[end] >= 'a' && sql[end] <= 'z') || (sql[end] >= 'A' && sql[end] <= 'Z') || sql[end] == '_' || sql[end] == '.'))) {
+		Reject("expression", "decimal", "values");
+	}
+	auto text = sql.substr(start, end - start);
+	// Keep the existing canonical exact-numeric codec's syntax. Exponent,
+	// separators, unusual leading signs and rounding stay unsupported.
+	if (text[0] == '+') { text = text.substr(1); }
+	if (text[0] == '.') { text = "0" + text; }
+	if (text.size() > 1 && text[0] == '-' && text[1] == '.') { text.insert(1, "0"); }
+	if (text.back() == '.') { text += '0'; }
+	auto literal = make_uniq<ConstantExpression>(Value(text));
+	literal->query_location = expr->query_location;
+	expr = make_uniq<CastExpression>(target, std::move(literal));
+}
 
 static bool SupportedParsedCast(const LogicalType &type) {
 	if (type.id() != LogicalTypeId::UNBOUND) { return SupportedType(type); }
@@ -136,7 +255,7 @@ static string UnaryName(ExpressionType type) {
 
 static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool columns = false,
                              bool predicate = false, idx_t depth = 0) {
-	if (++nodes > 16384 || depth > 64) { Reject(); }
+	if (++nodes > 16384 || depth > 64) { Reject("budget"); }
 	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) { return; }
 	if (expr.GetExpressionClass() == ExpressionClass::PARAMETER) { return; }
 	if (columns && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) { return; }
@@ -167,7 +286,7 @@ static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool co
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expr.Cast<CastExpression>();
-		if (cast.try_cast || !SupportedParsedCast(cast.cast_type)) { Reject(); }
+		if (cast.try_cast || !SupportedParsedCast(cast.cast_type)) { Reject("cast", TypeFamily(cast.cast_type), "expression"); }
 		CheckParsedValue(*cast.child, nodes, columns, predicate, depth + 1);
 		return;
 	}
@@ -209,7 +328,7 @@ static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool co
 struct ExportBudget {
 	idx_t nodes = 0;
 	void Check(idx_t depth) {
-		if (++nodes > 16384 || depth > 64) { Reject(); }
+		if (++nodes > 16384 || depth > 64) { Reject("budget"); }
 	}
 };
 
@@ -221,7 +340,7 @@ static LogicalType ExportType(const Expression &expr) {
 		if (!parameter.parameter_data || expr.return_type != parameter.parameter_data->return_type ||
 		    expr.return_type.id() == LogicalTypeId::SQLNULL) { Reject(); }
 	}
-	if (!SupportedType(expr.return_type)) { Reject(); }
+	if (!SupportedType(expr.return_type)) { Reject("type", TypeFamily(expr.return_type), "expression"); }
 	return expr.return_type;
 }
 
@@ -459,7 +578,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 	try {
 		parser.ParseQuery(sql);
 		phase = "shape";
-		if (parser.statements.size() != 1) { Reject(); }
+		if (parser.statements.size() != 1) { Reject("statement_shape", "unknown", "statements"); }
 		auto &stmt = *parser.statements[0];
 		if (stmt.named_param_map.size() > 65535) { Reject(); }
 		for (auto &parameter : stmt.named_param_map) {
@@ -470,11 +589,15 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		string catalog, schema, table_name, operation;
 		vector<string> input_columns;
 		vector<pair<idx_t, idx_t>> default_cells;
-		idx_t parsed_nodes = 0;
+		idx_t parsed_nodes = 0, normalized_nodes = 0;
 		LogicalOperatorType expected_root;
 		if (stmt.type == StatementType::INSERT_STATEMENT) {
 			auto &insert = stmt.Cast<InsertStatement>();
+			if (!insert.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
+			if (!insert.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
+			if (insert.on_conflict_info) { Reject("statement_shape", "unknown", "upsert"); }
 			auto values = insert.GetValuesList();
+			if (!values && !insert.default_values) { Reject("statement_shape", "unknown", "insert_select"); }
 			if (!values || values->values.empty() || values->values.size() > 4096 || insert.columns.empty() ||
 			    insert.on_conflict_info || insert.default_values || !insert.returning_list.empty() || !insert.cte_map.map.empty() ||
 			    insert.column_order != InsertColumnOrder::INSERT_BY_POSITION) { Reject(); }
@@ -486,7 +609,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 					if (expr->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
 						if (!coordinated || ++parsed_nodes > 16384) { Reject(); }
 						default_cells.emplace_back(row_index, input_index);
-					} else { CheckParsedValue(*expr, parsed_nodes); }
+					} else { NormalizeBinaryLiterals(expr, sql, normalized_nodes); CheckParsedValue(*expr, parsed_nodes); }
 				}
 			}
 			catalog = insert.catalog; schema = insert.schema; table_name = insert.table;
@@ -495,16 +618,22 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			TableRef *ref = nullptr;
 			if (stmt.type == StatementType::UPDATE_STATEMENT) {
 				auto &update = stmt.Cast<UpdateStatement>();
+				if (!update.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
+				if (!update.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
+				if (update.from_table) { Reject("statement_shape", "unknown", "update_from"); }
 				if (update.from_table || !update.returning_list.empty() || !update.cte_map.map.empty() || !update.set_info ||
 				    update.set_info->columns.empty()) { Reject(); }
-				for (auto &expr : update.set_info->expressions) { CheckParsedValue(*expr, parsed_nodes, true); }
-				if (update.set_info->condition) { CheckParsedValue(*update.set_info->condition, parsed_nodes, true, true); }
+				for (auto &expr : update.set_info->expressions) { NormalizeBinaryLiterals(expr, sql, normalized_nodes); CheckParsedValue(*expr, parsed_nodes, true); }
+				if (update.set_info->condition) { NormalizeBinaryLiterals(update.set_info->condition, sql, normalized_nodes); CheckParsedValue(*update.set_info->condition, parsed_nodes, true, true); }
 				ref = update.table.get(); input_columns = update.set_info->columns;
 				operation = "UPDATE"; expected_root = LogicalOperatorType::LOGICAL_UPDATE;
 			} else if (stmt.type == StatementType::DELETE_STATEMENT) {
 				auto &del = stmt.Cast<DeleteStatement>();
+				if (!del.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
+				if (!del.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
+				if (!del.using_clauses.empty()) { Reject("statement_shape", "unknown", "delete_using"); }
 				if (!del.using_clauses.empty() || !del.returning_list.empty() || !del.cte_map.map.empty()) { Reject(); }
-				if (del.condition) { CheckParsedValue(*del.condition, parsed_nodes, true, true); }
+				if (del.condition) { NormalizeBinaryLiterals(del.condition, sql, normalized_nodes); CheckParsedValue(*del.condition, parsed_nodes, true, true); }
 				ref = del.table.get(); operation = "DELETE"; expected_root = LogicalOperatorType::LOGICAL_DELETE;
 			} else { Reject(); }
 			if (!ref || ref->type != TableReferenceType::BASE_TABLE) { Reject(); }
@@ -535,7 +664,31 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		// source association. INSERT still accounts for every omitted column.
 		auto opaque_columns = coordinated && (product == "postgres" || product == "mysql") && operation != "INSERT";
 		for (auto &column : table.GetColumns().Logical()) {
-			if (column.HasDefaultValue() || (!opaque_columns && !SupportedType(column.Type()))) { Reject(); }
+			if (column.HasDefaultValue()) { Reject("default", TypeFamily(column.Type())); }
+			if (!opaque_columns && !SupportedType(column.Type())) { Reject("type", TypeFamily(column.Type())); }
+		}
+		if (coordinated && product == "mysql") {
+			if (operation == "INSERT") {
+				auto &insert = stmt.Cast<InsertStatement>();
+				for (auto &row : insert.GetValuesList()->values) {
+					if (row.size() != input_columns.size()) { Reject("statement_shape", "unknown", "values"); }
+					for (idx_t i = 0; i < row.size(); i++) {
+						NormalizeBinaryLiterals(row[i], sql, normalized_nodes, 0, true);
+						NormalizeWideDecimalLiteral(row[i], table.GetColumns().GetColumn(input_columns[i]).Type(), sql);
+					}
+				}
+			} else if (operation == "UPDATE") {
+				auto &update = stmt.Cast<UpdateStatement>();
+				if (update.set_info->expressions.size() != input_columns.size()) { Reject("statement_shape"); }
+				if (update.set_info->condition) { NormalizeBinaryLiterals(update.set_info->condition, sql, normalized_nodes, 0, true); }
+				for (idx_t i = 0; i < input_columns.size(); i++) {
+					NormalizeBinaryLiterals(update.set_info->expressions[i], sql, normalized_nodes, 0, true);
+					NormalizeWideDecimalLiteral(update.set_info->expressions[i], table.GetColumns().GetColumn(input_columns[i]).Type(), sql);
+				}
+			} else if (operation == "DELETE") {
+				auto &del = stmt.Cast<DeleteStatement>();
+				if (del.condition) { NormalizeBinaryLiterals(del.condition, sql, normalized_nodes, 0, true); }
+			}
 		}
 		phase = "bind";
 		auto binder = Binder::CreateBinder(context);
@@ -611,10 +764,11 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		if (result->document.size() > 4 * 1024 * 1024) { Reject(); }
 		types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
 		return std::move(result);
-	} catch (const MutationUnsupported &) {
+	} catch (const MutationUnsupported &rejection) {
         if (diagnostics) {
             auto result = make_uniq<MutationProbeData>();
-            result->document = R"({"contract_version":1,"purpose":"mutation_capability_rejection","reason":"dialect_not_supported"})";
+            result->document = R"({"contract_version":2,"purpose":"mutation_capability_rejection","reason":"dialect_not_supported","stage":)" + QuoteJSON(phase) +
+                ",\"rule\":" + QuoteJSON(rejection.rule) + ",\"type_family\":" + QuoteJSON(rejection.family) + ",\"shape\":" + QuoteJSON(rejection.shape) + "}";
             types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
             return std::move(result);
         }
