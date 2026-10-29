@@ -10,6 +10,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
@@ -586,7 +587,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			if (id.empty() || id.size() > 5 || id[0] == '0' || id.find_first_not_of("0123456789") != string::npos ||
 			    std::stoul(id) > stmt.named_param_map.size()) { Reject(); }
 		}
-		string catalog, schema, table_name, operation;
+		string catalog, schema, table_name, operation, returning_column;
 		vector<string> input_columns;
 		vector<pair<idx_t, idx_t>> default_cells;
 		idx_t parsed_nodes = 0, normalized_nodes = 0;
@@ -594,7 +595,15 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		if (stmt.type == StatementType::INSERT_STATEMENT) {
 			auto &insert = stmt.Cast<InsertStatement>();
 			if (!insert.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
-			if (!insert.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
+			if (!insert.returning_list.empty()) {
+                if (!coordinated || insert.returning_list.size() != 1 ||
+                    insert.returning_list[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+                    !insert.returning_list[0]->GetAlias().empty()) { Reject("statement_shape", "unknown", "returning"); }
+                auto &column = insert.returning_list[0]->Cast<ColumnRefExpression>();
+                if (column.column_names.size() != 1) { Reject("statement_shape", "unknown", "returning"); }
+                returning_column = column.GetColumnName();
+                insert.returning_list.clear(); // Export target-column facts separately; bind the original VALUES once.
+            }
 			if (insert.on_conflict_info) { Reject("statement_shape", "unknown", "upsert"); }
 			auto values = insert.GetValuesList();
 			if (!values && !insert.default_values) { Reject("statement_shape", "unknown", "insert_select"); }
@@ -649,6 +658,12 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		auto &table = Catalog::GetEntry<TableCatalogEntry>(context, catalog, schema, table_name);
 		auto product = table.ParentCatalog().GetCatalogType();
 		if (coordinated && product != "postgres" && (!relational || (product != "mysql" && product != "sqlserver" && product != "oracle" && product != "odbc_catalog"))) { Reject(); }
+        if (!returning_column.empty()) {
+            if (product != "postgres" && product != "mysql") { Reject("statement_shape", "unknown", "returning"); }
+            auto &column = table.GetColumns().GetColumn(returning_column);
+            if (!SupportedType(column.Type())) { Reject("type", TypeFamily(column.Type())); }
+            returning_column = column.Name();
+        }
 		if (table.temporary || table.HasGeneratedColumns() ||
 		    (operation == "INSERT" && !coordinated && table.GetColumns().PhysicalColumnCount() != input_columns.size())) { Reject(); }
 		for (auto &constraint : table.GetConstraints()) {
@@ -712,8 +727,9 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		ExportBudget budget;
 		auto result = make_uniq<MutationProbeData>();
 		result->document = coordinated
-            ? "{\"contract_version\":3,\"purpose\":" + QuoteJSON(product + "_mutation_binding") + ",\"execution_eligible\":true,\"qualified_target\":true,\"catalog_type\":" + QuoteJSON(product) + ","
+            ? "{\"contract_version\":" + string(returning_column.empty() ? "3" : "4") + ",\"purpose\":" + QuoteJSON(product + "_mutation_binding") + ",\"execution_eligible\":true,\"qualified_target\":true,\"catalog_type\":" + QuoteJSON(product) + ","
             : "{\"contract_version\":2,\"purpose\":\"binding_probe\",\"execution_eligible\":false,";
+        if (!returning_column.empty()) { result->document += "\"returning_column\":" + QuoteJSON(returning_column) + ","; }
 		result->document += "\"duckdb_version\":" + QuoteJSON(DuckDB::LibraryVersion()) + ",\"operation\":" + QuoteJSON(operation) + ",\"target\":{";
 		result->document += "\"catalog\":" + QuoteJSON(table.ParentCatalog().GetName()) + ",\"schema\":" + QuoteJSON(table.ParentSchema().name);
 		result->document += ",\"table\":" + QuoteJSON(table.name) + ",\"duckdb_oid\":" + std::to_string(table.oid) + "},\"input_columns\":[";
