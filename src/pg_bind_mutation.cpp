@@ -45,6 +45,8 @@
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include <atomic>
+#include <cstdio>
 
 namespace duckdb {
 
@@ -57,6 +59,30 @@ static string QuoteJSON(const string &value) {
 		else { result += c; }
 	}
 	return result + "\"";
+}
+
+// Unexpected parser/catalog/binder failures must retain their native cause in
+// server diagnostics without redacting the original message. The client
+// rejection retains only the phase and correlation ID, not this extra payload.
+static uint64_t LogMutationBindingException(const char *phase, const string &operation, const string &catalog, const string &schema,
+                                           const string &table, TableCatalogEntry *target, const std::exception &error) {
+	static std::atomic<uint64_t> sequence {0};
+	auto id = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+	string columns = "[";
+	bool first = true;
+	if (target) {
+		for (auto &column : target->GetColumns().Logical()) {
+			if (!first) { columns += ","; }
+			first = false;
+			columns += "{\"name\":" + QuoteJSON(column.Name()) + ",\"type\":" + QuoteJSON(column.Type().ToString()) + "}";
+		}
+	}
+	columns += "]";
+	auto line = "{\"event\":\"fedquery_native_mutation_bind_failed\",\"native_diagnostic_id\":" + std::to_string(id) +
+	    ",\"phase\":" + QuoteJSON(phase) + ",\"operation\":" + QuoteJSON(operation) + ",\"catalog\":" + QuoteJSON(catalog) + ",\"schema\":" + QuoteJSON(schema) +
+	    ",\"table\":" + QuoteJSON(table) + ",\"native_columns\":" + columns +
+	    ",\"error_message\":" + QuoteJSON(error.what()) + "}\n";
+	return std::fwrite(line.data(), 1, line.size(), stderr) == line.size() ? id : 0;
 }
 
 static bool MySQLWideDecimal(const LogicalType &type) {
@@ -576,6 +602,8 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 	if (sql.size() > 1024 * 1024) { Reject(); }
 	Parser parser(context.GetParserOptions());
 	const char *phase = "parse";
+	string catalog, schema, table_name, operation;
+	TableCatalogEntry *diagnostic_table = nullptr;
 	try {
 		parser.ParseQuery(sql);
 		phase = "shape";
@@ -587,7 +615,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			if (id.empty() || id.size() > 5 || id[0] == '0' || id.find_first_not_of("0123456789") != string::npos ||
 			    std::stoul(id) > stmt.named_param_map.size()) { Reject(); }
 		}
-		string catalog, schema, table_name, operation, returning_column;
+		string returning_column;
 		vector<string> input_columns;
 		vector<pair<idx_t, idx_t>> default_cells;
 		idx_t parsed_nodes = 0, normalized_nodes = 0;
@@ -656,6 +684,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		phase = "target";
 		if (coordinated && (catalog.empty() || schema.empty())) { Reject(); }
 		auto &table = Catalog::GetEntry<TableCatalogEntry>(context, catalog, schema, table_name);
+		diagnostic_table = &table;
 		auto product = table.ParentCatalog().GetCatalogType();
 		if (coordinated && product != "postgres" && (!relational || (product != "mysql" && product != "sqlserver" && product != "oracle" && product != "odbc_catalog"))) { Reject(); }
         if (!returning_column.empty()) {
@@ -789,10 +818,18 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
             return std::move(result);
         }
         throw BinderException(string("mutation binding probe rejected the statement; phase=") + phase);
-	} catch (const std::exception &) {
-		// Parser/binder errors may include SQL or literal values; keep probe
-		// failures generic rather than forwarding them into protocol logs.
-		throw BinderException(string("mutation binding probe rejected the statement; phase=") + phase);
+	} catch (const std::exception &error) {
+		// Unexpected failures need the same diagnostics on every entry point.
+		// Keep `diagnostics` limited to the versioned capability-rejection
+		// document above: legacy/PostgreSQL callers still expect an exception.
+		uint64_t id = 0;
+		try {
+			id = LogMutationBindingException(phase, operation, catalog, schema, table_name, diagnostic_table, error);
+		} catch (...) {
+			// Diagnostic allocation/formatting must not replace the rejection.
+		}
+		throw BinderException(string("mutation binding probe rejected the statement; phase=") + phase +
+		                      (id ? "; native_diagnostic_id=" + std::to_string(id) : ""));
 	}
 }
 
