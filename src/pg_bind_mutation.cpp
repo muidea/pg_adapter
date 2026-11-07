@@ -810,7 +810,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
 		return std::move(result);
 	} catch (const MutationUnsupported &rejection) {
-        if (diagnostics) {
+        if (coordinated || diagnostics) {
             auto result = make_uniq<MutationProbeData>();
             result->document = R"({"contract_version":2,"purpose":"mutation_capability_rejection","reason":"dialect_not_supported","stage":)" + QuoteJSON(phase) +
                 ",\"rule\":" + QuoteJSON(rejection.rule) + ",\"type_family\":" + QuoteJSON(rejection.family) + ",\"shape\":" + QuoteJSON(rejection.shape) + "}";
@@ -820,14 +820,21 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
         throw BinderException(string("mutation binding probe rejected the statement; phase=") + phase);
 	} catch (const std::exception &error) {
 		// Unexpected failures need the same diagnostics on every entry point.
-		// Keep `diagnostics` limited to the versioned capability-rejection
-		// document above: legacy/PostgreSQL callers still expect an exception.
+		// Coordinated entry points return a non-executable, structured rejection.
+		// The diagnostic probe retains its exception-only contract.
 		uint64_t id = 0;
 		try {
 			id = LogMutationBindingException(phase, operation, catalog, schema, table_name, diagnostic_table, error);
 		} catch (...) {
 			// Diagnostic allocation/formatting must not replace the rejection.
 		}
+        if (coordinated) {
+            auto result = make_uniq<MutationProbeData>();
+            result->document = R"({"purpose":"mutation_binding_rejection","stage":)" + QuoteJSON(phase) +
+                ",\"native_diagnostic_id\":" + std::to_string(id) + "}";
+            types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
+            return std::move(result);
+        }
 		throw BinderException(string("mutation binding probe rejected the statement; phase=") + phase +
 		                      (id ? "; native_diagnostic_id=" + std::to_string(id) : ""));
 	}
