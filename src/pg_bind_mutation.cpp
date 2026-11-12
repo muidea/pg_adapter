@@ -99,6 +99,23 @@ static bool MySQLWideDecimal(const LogicalType &type) {
 	       name == "MYSQL_DECIMAL(" + std::to_string(width) + "," + std::to_string(scale) + ")";
 }
 
+// Unsigned source integers are exposed to the federation as exact canonical
+// NUMERIC(p,0). The extension owns this identity conversion; the native plan
+// must never leak DuckDB's UBIGINT/UINTEGER family into the PG mutation IR.
+static LogicalType CanonicalType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::UTINYINT: return LogicalType::DECIMAL(3, 0);
+	case LogicalTypeId::USMALLINT: return LogicalType::DECIMAL(5, 0);
+	case LogicalTypeId::UINTEGER: return LogicalType::DECIMAL(10, 0);
+	case LogicalTypeId::UBIGINT: return LogicalType::DECIMAL(20, 0);
+	// DuckDB binds some integer expressions (including unsigned comparisons)
+	// as HUGEINT. MySQL unsigned values are at most 20 digits, so exact
+	// NUMERIC(38,0) is a safe canonical carrier for this path.
+	case LogicalTypeId::HUGEINT: return LogicalType::DECIMAL(38, 0);
+	default: return type;
+	}
+}
+
 static bool SupportedType(const LogicalType &type) {
 	if (type.HasAlias()) { return MySQLWideDecimal(type); }
 	switch (type.id()) {
@@ -112,6 +129,7 @@ static bool SupportedType(const LogicalType &type) {
 	case LogicalTypeId::BIGINT:
 	case LogicalTypeId::DATE:
 	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
 	case LogicalTypeId::UUID:
 	case LogicalTypeId::TIME:
 	case LogicalTypeId::FLOAT:
@@ -119,6 +137,12 @@ static bool SupportedType(const LogicalType &type) {
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 	case LogicalTypeId::SQLNULL: return true;
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::HUGEINT:
+		return SupportedType(CanonicalType(type));
 	default: return false;
 	}
 }
@@ -368,7 +392,7 @@ static LogicalType ExportType(const Expression &expr) {
 		    expr.return_type.id() == LogicalTypeId::SQLNULL) { Reject(); }
 	}
 	if (!SupportedType(expr.return_type)) { Reject("type", TypeFamily(expr.return_type), "expression"); }
-	return expr.return_type;
+	return CanonicalType(expr.return_type);
 }
 
 // The scanner's exact decimal collation injects a key function into bound
@@ -553,9 +577,10 @@ static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, E
 		result += ",\"table_index\":" + std::to_string(get.table_index) + ",\"scan_columns\":[";
 		first = true;
 		for (auto &column : get.GetColumnIds()) {
-			if (column.HasChildren() || !SupportedType(get.GetColumnType(column))) { Reject(); }
+			auto column_type = CanonicalType(get.GetColumnType(column));
+			if (column.HasChildren() || !SupportedType(column_type)) { Reject(); }
 			if (!first) { result += ","; } first = false;
-			result += "{\"physical_index\":" + std::to_string(column.GetPrimaryIndex()) + ",\"name\":" + QuoteJSON(get.GetColumnName(column)) + ",\"type\":" + QuoteJSON(get.GetColumnType(column).ToString()) + "}";
+			result += "{\"physical_index\":" + std::to_string(column.GetPrimaryIndex()) + ",\"name\":" + QuoteJSON(get.GetColumnName(column)) + ",\"type\":" + QuoteJSON(column_type.ToString()) + "}";
 		}
 		result += "]";
 	}
@@ -699,8 +724,12 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			// v2 diagnostic admission stays unchanged. For coordinated v3, the
 			// source snapshot separately certifies ordinary immediate PK/UNIQUE
 			// indexes. Native constraints are bound, never executed or removed.
-			if (!coordinated || (constraint->type != ConstraintType::NOT_NULL &&
-			                     constraint->type != ConstraintType::UNIQUE)) { Reject(); }
+			// MySQL FK/CHECK are source-enforced; the guarded statement must not
+			// bypass them, but they no longer reject the whole table.
+			bool source_enforced_mysql = coordinated && product == "mysql" &&
+				(constraint->type == ConstraintType::FOREIGN_KEY || constraint->type == ConstraintType::CHECK);
+			if (!coordinated || ((constraint->type != ConstraintType::NOT_NULL &&
+			                     constraint->type != ConstraintType::UNIQUE) && !source_enforced_mysql)) { Reject(); }
 		}
 		// Untouched types do not participate in UPDATE/DELETE expression
 		// conversion. Keep all columns in the descriptor; every actual scan,
@@ -770,7 +799,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		first = true;
 		for (auto &column : table.GetColumns().Logical()) {
 			if (!first) { result->document += ","; } first = false;
-			result->document += "{\"name\":" + QuoteJSON(column.Name()) + ",\"type\":" + QuoteJSON(column.Type().ToString()) + "}";
+			result->document += "{\"name\":" + QuoteJSON(column.Name()) + ",\"type\":" + QuoteJSON(CanonicalType(column.Type()).ToString()) + "}";
 		}
 		result->document += "]";
 		if (operation == "INSERT") {
@@ -779,7 +808,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			first = true;
 			for (auto &type : insert.expected_types) {
 				if (!first) { result->document += ","; } first = false;
-				result->document += QuoteJSON(type.ToString());
+				result->document += QuoteJSON(CanonicalType(type).ToString());
 			}
 			result->document += "],\"column_index_map\":[";
 			first = true;
