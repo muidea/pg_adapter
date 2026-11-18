@@ -15,6 +15,7 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -59,6 +60,14 @@ static string QuoteJSON(const string &value) {
 		else { result += c; }
 	}
 	return result + "\"";
+}
+
+static string QuoteJSON(const Identifier &value) {
+	return QuoteJSON(value.GetIdentifierName());
+}
+
+static string QuoteJSON(const char *value) {
+	return QuoteJSON(value ? string(value) : string());
 }
 
 // Unexpected parser/catalog/binder failures must retain their native cause in
@@ -195,9 +204,9 @@ static void NormalizeBinaryLiterals(unique_ptr<ParsedExpression> &expr, const st
 	if (++nodes > 16384 || depth > 64) { Reject("budget"); }
 	string encoded;
 	bool binary = false;
-	if (mysql_hex && expr->GetExpressionClass() == ExpressionClass::CONSTANT && expr->query_location.IsValid()) {
-		auto pos = expr->query_location.GetIndex();
-		auto &value = expr->Cast<ConstantExpression>().value;
+	if (mysql_hex && expr->GetExpressionClass() == ExpressionClass::CONSTANT && expr->GetQueryLocation().IsValid()) {
+		auto pos = expr->GetQueryLocation().GetOffset().GetIndex();
+		auto value = expr->Cast<ConstantExpression>().GetLiteral().ToValue();
 		if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR && pos + 2 <= sql.size() &&
 		    (sql[pos] == 'x' || sql[pos] == 'X') && sql[pos + 1] == '\'') {
 			auto end = sql.find('\'', pos + 2);
@@ -208,11 +217,15 @@ static void NormalizeBinaryLiterals(unique_ptr<ParsedExpression> &expr, const st
 		}
 	} else if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &fn = expr->Cast<FunctionExpression>();
-		if (fn.function_name == "decode" && fn.catalog.empty() && fn.schema.empty() && !fn.is_operator && !fn.distinct &&
-		    !fn.filter && (!fn.order_bys || fn.order_bys->orders.empty()) && !fn.export_state && fn.children.size() == 2 &&
-		    fn.children[0]->GetExpressionClass() == ExpressionClass::CONSTANT && fn.children[1]->GetExpressionClass() == ExpressionClass::CONSTANT) {
-			auto &value = fn.children[0]->Cast<ConstantExpression>().value;
-			auto &format = fn.children[1]->Cast<ConstantExpression>().value;
+		auto &args = fn.GetArguments();
+		if (fn.FunctionName() == "decode" && fn.GetQualifiedName().Catalog().empty() &&
+		    fn.GetQualifiedName().Schema().empty() && !fn.IsOperator() && !fn.Distinct() &&
+		    !fn.Filter() && (!fn.OrderBy() || fn.OrderBy()->orders.empty()) && !fn.ExportState() &&
+		    args.size() == 2 && !args[0].HasName() && !args[1].HasName() &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+			auto format = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
 			if (!value.IsNull() && !format.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
 			    format.type().id() == LogicalTypeId::VARCHAR && StringValue::Get(format) == "hex") {
 				encoded = StringValue::Get(value);
@@ -223,8 +236,8 @@ static void NormalizeBinaryLiterals(unique_ptr<ParsedExpression> &expr, const st
 	if (binary) {
 		string bytes;
 		if (!HexBytes(encoded, bytes)) { Reject("expression", "binary", "expression"); }
-		auto replacement = make_uniq<ConstantExpression>(Value::BLOB_RAW(bytes));
-		replacement->query_location = expr->query_location;
+		auto replacement = ConstantExpression::FromValue(Value::BLOB_RAW(bytes));
+		replacement->SetQueryLocation(expr->GetQueryLocation());
 		expr = std::move(replacement);
 		return;
 	}
@@ -238,10 +251,10 @@ static void NormalizeBinaryLiterals(unique_ptr<ParsedExpression> &expr, const st
 // binding to the scanner-owned exact-decimal alias. Never stringify a rounded
 // floating value or infer a parameter/expression from source text.
 static void NormalizeWideDecimalLiteral(unique_ptr<ParsedExpression> &expr, const LogicalType &target, const string &sql) {
-	if (!MySQLWideDecimal(target) || expr->GetExpressionClass() != ExpressionClass::CONSTANT || !expr->query_location.IsValid()) { return; }
-	auto &value = expr->Cast<ConstantExpression>().value;
+	if (!MySQLWideDecimal(target) || expr->GetExpressionClass() != ExpressionClass::CONSTANT || !expr->GetQueryLocation().IsValid()) { return; }
+	auto value = expr->Cast<ConstantExpression>().GetLiteral().ToValue();
 	if (value.IsNull() || value.type().id() != LogicalTypeId::DOUBLE) { return; }
-	auto start = expr->query_location.GetIndex(), end = start;
+	auto start = expr->GetQueryLocation().GetOffset().GetIndex(), end = start;
 	if (end >= sql.size()) { Reject("expression", "decimal", "values"); }
 	if (sql[end] == '-' || sql[end] == '+') { end++; }
 	bool dot = false, digit = false;
@@ -262,18 +275,14 @@ static void NormalizeWideDecimalLiteral(unique_ptr<ParsedExpression> &expr, cons
 	if (text[0] == '.') { text = "0" + text; }
 	if (text.size() > 1 && text[0] == '-' && text[1] == '.') { text.insert(1, "0"); }
 	if (text.back() == '.') { text += '0'; }
-	auto literal = make_uniq<ConstantExpression>(Value(text));
-	literal->query_location = expr->query_location;
+	auto literal = ConstantExpression::String(text);
+	literal->SetQueryLocation(expr->GetQueryLocation());
 	expr = make_uniq<CastExpression>(target, std::move(literal));
 }
 
-static bool SupportedParsedCast(const LogicalType &type) {
-	if (type.id() != LogicalTypeId::UNBOUND) { return SupportedType(type); }
-	auto &parsed = *UnboundType::GetTypeExpression(type);
-	if (parsed.GetExpressionClass() != ExpressionClass::TYPE) { return false; }
-	auto &expr = parsed.Cast<TypeExpression>();
+static bool SupportedParsedCast(const TypeExpression &expr) {
 	if (!expr.GetCatalog().empty() || !expr.GetSchema().empty() || !expr.GetChildren().empty()) { return false; }
-	auto name = StringUtil::Upper(expr.GetTypeName());
+	auto name = StringUtil::Upper(expr.GetTypeName().GetIdentifierName());
 	return name == "BOOLEAN" || name == "SMALLINT" || name == "INTEGER" || name == "BIGINT" || name == "VARCHAR" ||
 	       name == "DATE" || name == "TIMESTAMP" || name == "UUID" || name == "TIME" ||
 	       name == "FLOAT" || name == "REAL" || name == "FLOAT4" || name == "DOUBLE" || name == "FLOAT8" ||
@@ -312,65 +321,74 @@ static void CheckParsedValue(const ParsedExpression &expr, idx_t &nodes, bool co
 	if (columns && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) { return; }
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &fn = expr.Cast<FunctionExpression>();
-		if (!fn.is_operator || !fn.catalog.empty() || !fn.schema.empty() || fn.distinct || fn.filter ||
-		    (fn.order_bys && !fn.order_bys->orders.empty()) || fn.export_state || fn.children.size() != 2 ||
-		    (fn.function_name != "+" && fn.function_name != "-" && fn.function_name != "*")) { Reject(); }
-		for (auto &child : fn.children) { CheckParsedValue(*child, nodes, columns, predicate, depth + 1); }
+		auto &args = fn.GetArguments();
+		if (!fn.IsOperator() || !fn.GetQualifiedName().Catalog().empty() || !fn.GetQualifiedName().Schema().empty() ||
+		    fn.Distinct() || fn.Filter() || (fn.OrderBy() && !fn.OrderBy()->orders.empty()) || fn.ExportState() ||
+		    args.size() != 2 || (fn.FunctionName() != "+" && fn.FunctionName() != "-" && fn.FunctionName() != "*")) { Reject(); }
+		for (auto &arg : args) {
+			if (arg.HasName()) { Reject(); }
+			CheckParsedValue(arg.GetExpression(), nodes, columns, predicate, depth + 1);
+		}
 		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::OPERATOR &&
 	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
 		auto &op = expr.Cast<OperatorExpression>();
-		if (op.children.size() < 2 || op.children.size() > 64) { Reject(); }
-		for (auto &child : op.children) { CheckParsedValue(*child, nodes, columns, predicate, depth + 1); }
+		auto &children = op.GetChildren();
+		if (children.size() < 2 || children.size() > 64) { Reject(); }
+		for (auto &child : children) { CheckParsedValue(*child, nodes, columns, predicate, depth + 1); }
 		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::CASE) {
 		auto &c = expr.Cast<CaseExpression>();
-		if (c.case_checks.empty() || c.case_checks.size() > 64 || !c.else_expr) { Reject(); }
-		for (auto &check : c.case_checks) {
+		auto &checks = c.CaseChecks();
+		if (checks.empty() || checks.size() > 64 || !const_cast<CaseExpression &>(c).ElseMutable()) { Reject(); }
+		for (auto &check : checks) {
 			CheckParsedValue(*check.when_expr, nodes, columns, true, depth + 1);
 			CheckParsedValue(*check.then_expr, nodes, columns, predicate, depth + 1);
 		}
-		CheckParsedValue(*c.else_expr, nodes, columns, predicate, depth + 1);
+		CheckParsedValue(c.Else(), nodes, columns, predicate, depth + 1);
 		return;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expr.Cast<CastExpression>();
-		if (cast.try_cast || !SupportedParsedCast(cast.cast_type)) { Reject("cast", TypeFamily(cast.cast_type), "expression"); }
-		CheckParsedValue(*cast.child, nodes, columns, predicate, depth + 1);
+		if (cast.IsTryCast() || !SupportedParsedCast(cast.TargetType())) {
+			Reject("cast", TypeFamily(UnboundType::TryDefaultBind(cast.TargetType())), "expression");
+		}
+		CheckParsedValue(cast.Child(), nodes, columns, predicate, depth + 1);
 		return;
 	}
 	if (predicate && expr.GetExpressionClass() == ExpressionClass::COMPARISON) {
 		auto &comparison = expr.Cast<ComparisonExpression>();
 		if (!SupportedComparison(comparison.GetExpressionType())) { Reject(); }
-		CheckParsedValue(*comparison.left, nodes, true, true, depth + 1);
-		CheckParsedValue(*comparison.right, nodes, true, true, depth + 1);
+		CheckParsedValue(comparison.Left(), nodes, true, true, depth + 1);
+		CheckParsedValue(comparison.Right(), nodes, true, true, depth + 1);
 		return;
 	}
 	if (predicate && expr.GetExpressionClass() == ExpressionClass::CONJUNCTION) {
 		auto &conjunction = expr.Cast<ConjunctionExpression>();
 		if (conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_AND &&
 		    conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_OR) { Reject(); }
-		for (auto &child : conjunction.children) { CheckParsedValue(*child, nodes, true, true, depth + 1); }
+		for (auto &child : conjunction.GetChildren()) { CheckParsedValue(*child, nodes, true, true, depth + 1); }
 		return;
 	}
 	if (predicate && expr.GetExpressionClass() == ExpressionClass::OPERATOR) {
 		auto &op = expr.Cast<OperatorExpression>();
+		auto &children = op.GetChildren();
 		if (SupportedMembership(op.GetExpressionType())) {
-			if (op.children.size() < 2 || op.children.size() > 257) { Reject(); }
-			for (auto &child : op.children) { CheckParsedValue(*child, nodes, true, false, depth + 1); }
+			if (children.size() < 2 || children.size() > 257) { Reject(); }
+			for (auto &child : children) { CheckParsedValue(*child, nodes, true, false, depth + 1); }
 		} else {
-			if (!SupportedUnary(op.GetExpressionType()) || op.children.size() != 1) { Reject(); }
-			CheckParsedValue(*op.children[0], nodes, true, true, depth + 1);
+			if (!SupportedUnary(op.GetExpressionType()) || children.size() != 1) { Reject(); }
+			CheckParsedValue(*children[0], nodes, true, true, depth + 1);
 		}
 		return;
 	}
 	if (predicate && expr.GetExpressionClass() == ExpressionClass::BETWEEN) {
 		auto &between = expr.Cast<BetweenExpression>();
-		CheckParsedValue(*between.input, nodes, true, false, depth + 1);
-		CheckParsedValue(*between.lower, nodes, true, false, depth + 1);
-		CheckParsedValue(*between.upper, nodes, true, false, depth + 1);
+		CheckParsedValue(between.Input(), nodes, true, false, depth + 1);
+		CheckParsedValue(between.LowerBound(), nodes, true, false, depth + 1);
+		CheckParsedValue(between.UpperBound(), nodes, true, false, depth + 1);
 		return;
 	}
 	Reject();
@@ -388,11 +406,11 @@ struct ExportBudget {
 static LogicalType ExportType(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_PARAMETER) {
 		auto &parameter = expr.Cast<BoundParameterExpression>();
-		if (!parameter.parameter_data || expr.return_type != parameter.parameter_data->return_type ||
-		    expr.return_type.id() == LogicalTypeId::SQLNULL) { Reject(); }
+		if (!parameter.ParameterData() || expr.GetReturnType() != parameter.ParameterData()->return_type ||
+		    expr.GetReturnType().id() == LogicalTypeId::SQLNULL) { Reject(); }
 	}
-	if (!SupportedType(expr.return_type)) { Reject("type", TypeFamily(expr.return_type), "expression"); }
-	return CanonicalType(expr.return_type);
+	if (!SupportedType(expr.GetReturnType())) { Reject("type", TypeFamily(expr.GetReturnType()), "expression"); }
+	return CanonicalType(expr.GetReturnType());
 }
 
 // The scanner's exact decimal collation injects a key function into bound
@@ -402,15 +420,16 @@ static LogicalType ExportType(const Expression &expr) {
 static const Expression &ComparisonOperand(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) { return expr; }
 	auto &fn = expr.Cast<BoundFunctionExpression>();
-	if (fn.function.name != "mysql_exact_decimal" || fn.children.size() != 1 ||
-	    expr.return_type.id() != LogicalTypeId::VARCHAR) { return expr; }
-	const Expression *input = fn.children[0].get();
-	if (input->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-		auto &cast = input->Cast<BoundCastExpression>();
-		if (cast.try_cast || cast.return_type.id() != LogicalTypeId::VARCHAR || cast.return_type.HasAlias()) { Reject(); }
-		input = cast.child.get();
+	auto &children = fn.GetChildren();
+	if (fn.Function().GetName() != "mysql_exact_decimal" || children.size() != 1 ||
+	    expr.GetReturnType().id() != LogicalTypeId::VARCHAR) { return expr; }
+	const Expression *input = children[0].get();
+	if (BoundCastExpression::IsCast(*input)) {
+		auto &cast = input->Cast<BoundFunctionExpression>();
+		if (BoundCastExpression::IsTryCast(cast) || cast.GetReturnType().id() != LogicalTypeId::VARCHAR || cast.GetReturnType().HasAlias()) { Reject(); }
+		input = &BoundCastExpression::Child(cast);
 	}
-	if (!MySQLWideDecimal(input->return_type)) { Reject(); }
+	if (!MySQLWideDecimal(input->GetReturnType())) { Reject(); }
 	return *input;
 }
 
@@ -421,27 +440,53 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
 		auto &fn = expr.Cast<BoundFunctionExpression>();
+		if (BoundCastExpression::IsCast(expr)) {
+			if (BoundCastExpression::IsTryCast(fn)) { Reject(); }
+			auto &child = BoundCastExpression::Child(fn);
+			result += ",\"kind\":\"cast\",\"source_type\":" + QuoteJSON(ExportType(child).ToString());
+			result += ",\"child\":" + ExportExpression(child, budget, depth + 1);
+			break;
+		}
+		if (BoundComparisonExpression::IsComparison(expr)) {
+			if (!SupportedComparison(fn.GetExpressionType())) { Reject(); }
+			result += ",\"kind\":\"comparison\",\"operator\":" + QuoteJSON(ExpressionTypeToOperator(fn.GetExpressionType()));
+			result += ",\"arguments\":[" + ExportExpression(ComparisonOperand(BoundComparisonExpression::Left(fn)), budget, depth + 1) + "," +
+			          ExportExpression(ComparisonOperand(BoundComparisonExpression::Right(fn)), budget, depth + 1) + "]";
+			break;
+		}
+		if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
+			if (!BoundBetweenExpression::HasValidBindData(fn) ||
+			    !BoundBetweenExpression::LowerInclusive(fn) || !BoundBetweenExpression::UpperInclusive(fn)) { Reject(); }
+			result += ",\"kind\":\"between\",\"operator\":\"BETWEEN\",\"arguments\":[";
+			result += ExportExpression(ComparisonOperand(BoundBetweenExpression::Input(fn)), budget, depth + 1) + ",";
+			result += ExportExpression(ComparisonOperand(BoundBetweenExpression::LowerBound(fn)), budget, depth + 1) + ",";
+			result += ExportExpression(ComparisonOperand(BoundBetweenExpression::UpperBound(fn)), budget, depth + 1) + "]";
+			break;
+		}
 		auto id = effective_type.id();
-		if ((fn.function.name != "+" && fn.function.name != "-" && fn.function.name != "*") || fn.children.size() != 2 ||
+		auto &children = fn.GetChildren();
+		auto &fn_name = fn.Function().GetName();
+		if ((fn_name != "+" && fn_name != "-" && fn_name != "*") || children.size() != 2 ||
 		    (id != LogicalTypeId::SMALLINT && id != LogicalTypeId::INTEGER && id != LogicalTypeId::BIGINT) ||
-		    ExportType(*fn.children[0]) != effective_type || ExportType(*fn.children[1]) != effective_type) { Reject(); }
-		result += ",\"kind\":\"arithmetic\",\"operator\":" + QuoteJSON(fn.function.name) + ",\"arguments\":[";
-		result += ExportExpression(*fn.children[0], budget, depth + 1) + "," + ExportExpression(*fn.children[1], budget, depth + 1) + "]";
+		    ExportType(*children[0]) != effective_type || ExportType(*children[1]) != effective_type) { Reject(); }
+		result += ",\"kind\":\"arithmetic\",\"operator\":" + QuoteJSON(fn_name) + ",\"arguments\":[";
+		result += ExportExpression(*children[0], budget, depth + 1) + "," + ExportExpression(*children[1], budget, depth + 1) + "]";
 		break;
 	}
 	case ExpressionClass::BOUND_CASE: {
 		auto &c = expr.Cast<BoundCaseExpression>();
-		if (c.case_checks.empty() || c.case_checks.size() > 64 || !c.else_expr || ExportType(*c.else_expr) != effective_type) { Reject(); }
+		auto &checks = c.CaseChecks();
+		if (checks.empty() || checks.size() > 64 || !c.ElseExpression() || ExportType(c.Else()) != effective_type) { Reject(); }
 		result += ",\"kind\":\"case\",\"arguments\":[";
-		for (auto &check : c.case_checks) {
+		for (auto &check : checks) {
 			if (ExportType(*check.when_expr).id() != LogicalTypeId::BOOLEAN || ExportType(*check.then_expr) != effective_type) { Reject(); }
 			result += ExportExpression(*check.when_expr, budget, depth + 1) + "," + ExportExpression(*check.then_expr, budget, depth + 1) + ",";
 		}
-		result += ExportExpression(*c.else_expr, budget, depth + 1) + "]";
+		result += ExportExpression(c.Else(), budget, depth + 1) + "]";
 		break;
 	}
 	case ExpressionClass::BOUND_CONSTANT: {
-		auto &value = expr.Cast<BoundConstantExpression>().value;
+		auto &value = expr.Cast<BoundConstantExpression>().GetValue();
 		result += ",\"kind\":\"constant\",\"is_null\":" + string(value.IsNull() ? "true" : "false");
 		// Typed scalar text, including shortest round-trip float text, remains
 		// payload, never logged or interpreted as generated SQL.
@@ -457,36 +502,22 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		}
 		break;
 	}
-	case ExpressionClass::BOUND_CAST: {
-		auto &cast = expr.Cast<BoundCastExpression>();
-		if (cast.try_cast) { Reject(); }
-		result += ",\"kind\":\"cast\",\"source_type\":" + QuoteJSON(ExportType(*cast.child).ToString());
-		result += ",\"child\":" + ExportExpression(*cast.child, budget, depth + 1);
-		break;
-	}
 	case ExpressionClass::BOUND_COLUMN_REF: {
 		auto &column = expr.Cast<BoundColumnRefExpression>();
-		if (column.depth != 0) { Reject(); }
-		result += ",\"kind\":\"column_binding\",\"table_index\":" + std::to_string(column.binding.table_index);
-		result += ",\"column_index\":" + std::to_string(column.binding.column_index);
+		if (column.Depth() != 0) { Reject(); }
+		result += ",\"kind\":\"column_binding\",\"table_index\":" + std::to_string(column.Binding().table_index.index);
+		result += ",\"column_index\":" + std::to_string(column.Binding().column_index.GetIndexUnsafe());
 		break;
 	}
 	case ExpressionClass::BOUND_PARAMETER: {
-		result += ",\"kind\":\"parameter\",\"identifier\":" + QuoteJSON(expr.Cast<BoundParameterExpression>().identifier);
-		break;
-	}
-	case ExpressionClass::BOUND_COMPARISON: {
-		auto &comparison = expr.Cast<BoundComparisonExpression>();
-		if (!SupportedComparison(comparison.GetExpressionType())) { Reject(); }
-		result += ",\"kind\":\"comparison\",\"operator\":" + QuoteJSON(ExpressionTypeToOperator(comparison.GetExpressionType()));
-		result += ",\"arguments\":[" + ExportExpression(ComparisonOperand(*comparison.left), budget, depth + 1) + "," + ExportExpression(ComparisonOperand(*comparison.right), budget, depth + 1) + "]";
+		result += ",\"kind\":\"parameter\",\"identifier\":" + QuoteJSON(expr.Cast<BoundParameterExpression>().Identifier());
 		break;
 	}
 	case ExpressionClass::BOUND_CONJUNCTION: {
 		auto &conjunction = expr.Cast<BoundConjunctionExpression>();
 		result += ",\"kind\":\"conjunction\",\"operator\":" + QuoteJSON(ExpressionTypeToOperator(conjunction.GetExpressionType())) + ",\"arguments\":[";
 		bool first = true;
-		for (auto &child : conjunction.children) {
+		for (auto &child : conjunction.GetChildren()) {
 			if (!first) { result += ","; } first = false;
 			result += ExportExpression(*child, budget, depth + 1);
 		}
@@ -495,41 +526,33 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 	}
 	case ExpressionClass::BOUND_OPERATOR: {
 		auto &op = expr.Cast<BoundOperatorExpression>();
+		auto &children = op.GetChildren();
 		if (op.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
-			if (op.children.size() < 2 || op.children.size() > 64) { Reject(); }
+			if (children.size() < 2 || children.size() > 64) { Reject(); }
 			result += ",\"kind\":\"coalesce\",\"arguments\":[";
 			bool first = true;
-			for (auto &child : op.children) {
+			for (auto &child : children) {
 				if (ExportType(*child) != effective_type) { Reject(); }
 				if (!first) { result += ","; } first = false;
 				result += ExportExpression(*child, budget, depth + 1);
 			}
 			result += "]";
 		} else if (SupportedMembership(op.GetExpressionType())) {
-			if (op.children.size() < 2 || op.children.size() > 257) { Reject(); }
+			if (children.size() < 2 || children.size() > 257) { Reject(); }
 			result += ",\"kind\":\"membership\",\"operator\":";
 			result += QuoteJSON(op.GetExpressionType() == ExpressionType::COMPARE_IN ? "IN" : "NOT IN");
 			result += ",\"arguments\":[";
 			bool first = true;
-			for (auto &child : op.children) {
+			for (auto &child : children) {
 				if (!first) { result += ","; } first = false;
 				result += ExportExpression(ComparisonOperand(*child), budget, depth + 1);
 			}
 			result += "]";
 		} else {
-			if (!SupportedUnary(op.GetExpressionType()) || op.children.size() != 1) { Reject(); }
+			if (!SupportedUnary(op.GetExpressionType()) || children.size() != 1) { Reject(); }
 			result += ",\"kind\":\"unary\",\"operator\":" + QuoteJSON(UnaryName(op.GetExpressionType()));
-			result += ",\"arguments\":[" + ExportExpression(*op.children[0], budget, depth + 1) + "]";
+			result += ",\"arguments\":[" + ExportExpression(*children[0], budget, depth + 1) + "]";
 		}
-		break;
-	}
-	case ExpressionClass::BOUND_BETWEEN: {
-		auto &between = expr.Cast<BoundBetweenExpression>();
-		if (!between.lower_inclusive || !between.upper_inclusive) { Reject(); }
-		result += ",\"kind\":\"between\",\"operator\":\"BETWEEN\",\"arguments\":[";
-		result += ExportExpression(ComparisonOperand(*between.input), budget, depth + 1) + ",";
-		result += ExportExpression(ComparisonOperand(*between.lower), budget, depth + 1) + ",";
-		result += ExportExpression(ComparisonOperand(*between.upper), budget, depth + 1) + "]";
 		break;
 	}
 	default: Reject();
@@ -553,12 +576,12 @@ static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, E
 	}
 	result += "]";
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		result += ",\"table_index\":" + std::to_string(op.Cast<LogicalProjection>().table_index);
+		result += ",\"table_index\":" + std::to_string(op.Cast<LogicalProjection>().table_index.index);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_UPDATE) {
 		auto &update = op.Cast<LogicalUpdate>();
 		if (&update.table != &target || update.return_chunk) { Reject(); }
-		result += ",\"table_index\":" + std::to_string(update.table_index) + ",\"update_is_del_and_insert\":" + string(update.update_is_del_and_insert ? "true" : "false") + ",\"write_columns\":[";
+		result += ",\"table_index\":" + std::to_string(update.table_index.index) + ",\"update_is_del_and_insert\":" + string(update.update_is_del_and_insert ? "true" : "false") + ",\"write_columns\":[";
 		first = true;
 		for (auto column : update.columns) {
 			if (!first) { result += ","; } first = false;
@@ -569,12 +592,12 @@ static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, E
 	if (op.type == LogicalOperatorType::LOGICAL_DELETE) {
 		auto &del = op.Cast<LogicalDelete>();
 		if (&del.table != &target || del.return_chunk) { Reject(); }
-		result += ",\"table_index\":" + std::to_string(del.table_index);
+		result += ",\"table_index\":" + std::to_string(del.table_index.index);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = op.Cast<LogicalGet>();
 		if (get.GetTable().get() != &target || !get.children.empty()) { Reject(); }
-		result += ",\"table_index\":" + std::to_string(get.table_index) + ",\"scan_columns\":[";
+		result += ",\"table_index\":" + std::to_string(get.table_index.index) + ",\"scan_columns\":[";
 		first = true;
 		for (auto &column : get.GetColumnIds()) {
 			auto column_type = CanonicalType(get.GetColumnType(column));
@@ -586,7 +609,7 @@ static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, E
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
 		auto &get = op.Cast<LogicalExpressionGet>();
-		result += ",\"table_index\":" + std::to_string(get.table_index) + ",\"rows\":[";
+		result += ",\"table_index\":" + std::to_string(get.table_index.index) + ",\"rows\":[";
 		first = true;
 		for (auto &row : get.expressions) {
 			if (!first) { result += ","; } first = false;
@@ -620,12 +643,12 @@ struct MutationProbeData : public TableFunctionData {
 };
 
 static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionBindInput &input,
-                                         vector<LogicalType> &types, vector<string> &names, bool coordinated,
+                                         vector<LogicalType> &types, vector<Identifier> &names, bool coordinated,
                                          bool relational = false, bool diagnostics = false) {
 	if (input.inputs[0].IsNull()) { Reject(); }
 	auto sql = input.inputs[0].GetValue<string>();
 	if (sql.size() > 1024 * 1024) { Reject(); }
-	Parser parser(context.GetParserOptions());
+	Parser parser(context);
 	const char *phase = "parse";
 	string catalog, schema, table_name, operation;
 	TableCatalogEntry *diagnostic_table = nullptr;
@@ -636,33 +659,36 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		auto &stmt = *parser.statements[0];
 		if (stmt.named_param_map.size() > 65535) { Reject(); }
 		for (auto &parameter : stmt.named_param_map) {
-			const auto &id = parameter.first;
+			const auto &id = parameter.first.GetIdentifierName();
 			if (id.empty() || id.size() > 5 || id[0] == '0' || id.find_first_not_of("0123456789") != string::npos ||
 			    std::stoul(id) > stmt.named_param_map.size()) { Reject(); }
 		}
-		string returning_column;
-		vector<string> input_columns;
+		Identifier returning_column;
+		vector<Identifier> input_columns;
 		vector<pair<idx_t, idx_t>> default_cells;
 		idx_t parsed_nodes = 0, normalized_nodes = 0;
 		LogicalOperatorType expected_root;
 		if (stmt.type == StatementType::INSERT_STATEMENT) {
 			auto &insert = stmt.Cast<InsertStatement>();
-			if (!insert.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
-			if (!insert.returning_list.empty()) {
-                if (!coordinated || insert.returning_list.size() != 1 ||
-                    insert.returning_list[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
-                    !insert.returning_list[0]->GetAlias().empty()) { Reject("statement_shape", "unknown", "returning"); }
-                auto &column = insert.returning_list[0]->Cast<ColumnRefExpression>();
-                if (column.column_names.size() != 1) { Reject("statement_shape", "unknown", "returning"); }
+			if (!insert.node) { Reject(); }
+			auto &insert_node = *insert.node;
+			if (!insert_node.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
+			if (!insert_node.returning_list.empty()) {
+                if (!coordinated || insert_node.returning_list.size() != 1 ||
+                    insert_node.returning_list[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+                    !insert_node.returning_list[0]->GetAlias().empty()) { Reject("statement_shape", "unknown", "returning"); }
+                auto &column = insert_node.returning_list[0]->Cast<ColumnRefExpression>();
+                if (column.ColumnNames().size() != 1) { Reject("statement_shape", "unknown", "returning"); }
                 returning_column = column.GetColumnName();
-                insert.returning_list.clear(); // Export target-column facts separately; bind the original VALUES once.
+                insert_node.returning_list.clear(); // Export target-column facts separately; bind the original VALUES once.
             }
-			if (insert.on_conflict_info) { Reject("statement_shape", "unknown", "upsert"); }
+			if (insert_node.on_conflict_info) { Reject("statement_shape", "unknown", "upsert"); }
 			auto values = insert.GetValuesList();
-			if (!values && !insert.default_values) { Reject("statement_shape", "unknown", "insert_select"); }
-			if (!values || values->values.empty() || values->values.size() > 4096 || insert.columns.empty() ||
-			    insert.on_conflict_info || insert.default_values || !insert.returning_list.empty() || !insert.cte_map.map.empty() ||
-			    insert.column_order != InsertColumnOrder::INSERT_BY_POSITION) { Reject(); }
+			if (!values && !insert_node.default_values) { Reject("statement_shape", "unknown", "insert_select"); }
+			if (!values || values->values.empty() || values->values.size() > 4096 || insert_node.columns.empty() ||
+			    insert_node.on_conflict_info || insert_node.default_values || !insert_node.returning_list.empty() ||
+			    !insert_node.cte_map.map.empty() ||
+			    insert_node.column_order != InsertColumnOrder::INSERT_BY_POSITION) { Reject(); }
 			for (idx_t row_index = 0; row_index < values->values.size(); row_index++) {
 				auto &row = values->values[row_index];
 				if (context.IsInterrupted()) { Reject(); }
@@ -674,41 +700,51 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 					} else { NormalizeBinaryLiterals(expr, sql, normalized_nodes); CheckParsedValue(*expr, parsed_nodes); }
 				}
 			}
-			catalog = insert.catalog; schema = insert.schema; table_name = insert.table;
-			input_columns = insert.columns; operation = "INSERT"; expected_root = LogicalOperatorType::LOGICAL_INSERT;
+			catalog = insert_node.qualified_name.Catalog().GetIdentifierName();
+			schema = insert_node.qualified_name.Schema().GetIdentifierName();
+			table_name = insert_node.qualified_name.Name().GetIdentifierName();
+			input_columns = insert_node.columns; operation = "INSERT"; expected_root = LogicalOperatorType::LOGICAL_INSERT;
 		} else {
 			TableRef *ref = nullptr;
 			if (stmt.type == StatementType::UPDATE_STATEMENT) {
 				auto &update = stmt.Cast<UpdateStatement>();
-				if (!update.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
-				if (!update.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
-				if (update.from_table) { Reject("statement_shape", "unknown", "update_from"); }
-				if (update.from_table || !update.returning_list.empty() || !update.cte_map.map.empty() || !update.set_info ||
-				    update.set_info->columns.empty()) { Reject(); }
-				for (auto &expr : update.set_info->expressions) { NormalizeBinaryLiterals(expr, sql, normalized_nodes); CheckParsedValue(*expr, parsed_nodes, true); }
-				if (update.set_info->condition) { NormalizeBinaryLiterals(update.set_info->condition, sql, normalized_nodes); CheckParsedValue(*update.set_info->condition, parsed_nodes, true, true); }
-				ref = update.table.get(); input_columns = update.set_info->columns;
+				if (!update.node) { Reject(); }
+				auto &update_node = *update.node;
+				if (!update_node.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
+				if (!update_node.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
+				if (update_node.from_table) { Reject("statement_shape", "unknown", "update_from"); }
+				if (update_node.from_table || !update_node.returning_list.empty() || !update_node.cte_map.map.empty() || !update_node.set_info ||
+				    update_node.set_info->columns.empty()) { Reject(); }
+				for (auto &expr : update_node.set_info->expressions) { NormalizeBinaryLiterals(expr, sql, normalized_nodes); CheckParsedValue(*expr, parsed_nodes, true); }
+				if (update_node.set_info->condition) { NormalizeBinaryLiterals(update_node.set_info->condition, sql, normalized_nodes); CheckParsedValue(*update_node.set_info->condition, parsed_nodes, true, true); }
+				ref = update_node.table.get(); input_columns = update_node.set_info->columns;
 				operation = "UPDATE"; expected_root = LogicalOperatorType::LOGICAL_UPDATE;
 			} else if (stmt.type == StatementType::DELETE_STATEMENT) {
 				auto &del = stmt.Cast<DeleteStatement>();
-				if (!del.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
-				if (!del.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
-				if (!del.using_clauses.empty()) { Reject("statement_shape", "unknown", "delete_using"); }
-				if (!del.using_clauses.empty() || !del.returning_list.empty() || !del.cte_map.map.empty()) { Reject(); }
-				if (del.condition) { NormalizeBinaryLiterals(del.condition, sql, normalized_nodes); CheckParsedValue(*del.condition, parsed_nodes, true, true); }
-				ref = del.table.get(); operation = "DELETE"; expected_root = LogicalOperatorType::LOGICAL_DELETE;
+				if (!del.node) { Reject(); }
+				auto &del_node = *del.node;
+				if (!del_node.cte_map.map.empty()) { Reject("statement_shape", "unknown", "cte"); }
+				if (!del_node.returning_list.empty()) { Reject("statement_shape", "unknown", "returning"); }
+				if (!del_node.using_clauses.empty()) { Reject("statement_shape", "unknown", "delete_using"); }
+				if (!del_node.using_clauses.empty() || !del_node.returning_list.empty() || !del_node.cte_map.map.empty()) { Reject(); }
+				if (del_node.condition) { NormalizeBinaryLiterals(del_node.condition, sql, normalized_nodes); CheckParsedValue(*del_node.condition, parsed_nodes, true, true); }
+				ref = del_node.table.get(); operation = "DELETE"; expected_root = LogicalOperatorType::LOGICAL_DELETE;
 			} else { Reject(); }
 			if (!ref || ref->type != TableReferenceType::BASE_TABLE) { Reject(); }
 			auto &base = ref->Cast<BaseTableRef>();
 			if (base.at_clause) { Reject(); }
-			catalog = base.catalog_name; schema = base.schema_name; table_name = base.table_name;
+			auto &qname = base.GetQualifiedName();
+			catalog = qname.Catalog().GetIdentifierName();
+			schema = qname.Schema().GetIdentifierName();
+			table_name = qname.Name().GetIdentifierName();
 		}
 		// Resolve the target through DuckDB's current catalog/search_path before
 		// binding defaults/constraints. Extra dependencies are deliberately not
 		// accepted by this first diagnostic version.
 		phase = "target";
 		if (coordinated && (catalog.empty() || schema.empty())) { Reject(); }
-		auto &table = Catalog::GetEntry<TableCatalogEntry>(context, catalog, schema, table_name);
+		auto &table = Catalog::GetEntry<TableCatalogEntry>(
+		    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(table_name)));
 		diagnostic_table = &table;
 		auto product = table.ParentCatalog().GetCatalogType();
 		if (coordinated && product != "postgres" && (!relational || (product != "mysql" && product != "sqlserver" && product != "oracle" && product != "odbc_catalog"))) { Reject(); }
@@ -751,21 +787,21 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 					}
 				}
 			} else if (operation == "UPDATE") {
-				auto &update = stmt.Cast<UpdateStatement>();
-				if (update.set_info->expressions.size() != input_columns.size()) { Reject("statement_shape"); }
-				if (update.set_info->condition) { NormalizeBinaryLiterals(update.set_info->condition, sql, normalized_nodes, 0, true); }
+				auto &update_node = *stmt.Cast<UpdateStatement>().node;
+				if (update_node.set_info->expressions.size() != input_columns.size()) { Reject("statement_shape"); }
+				if (update_node.set_info->condition) { NormalizeBinaryLiterals(update_node.set_info->condition, sql, normalized_nodes, 0, true); }
 				for (idx_t i = 0; i < input_columns.size(); i++) {
-					NormalizeBinaryLiterals(update.set_info->expressions[i], sql, normalized_nodes, 0, true);
-					NormalizeWideDecimalLiteral(update.set_info->expressions[i], table.GetColumns().GetColumn(input_columns[i]).Type(), sql);
+					NormalizeBinaryLiterals(update_node.set_info->expressions[i], sql, normalized_nodes, 0, true);
+					NormalizeWideDecimalLiteral(update_node.set_info->expressions[i], table.GetColumns().GetColumn(input_columns[i]).Type(), sql);
 				}
 			} else if (operation == "DELETE") {
-				auto &del = stmt.Cast<DeleteStatement>();
-				if (del.condition) { NormalizeBinaryLiterals(del.condition, sql, normalized_nodes, 0, true); }
+				auto &del_node = *stmt.Cast<DeleteStatement>().node;
+				if (del_node.condition) { NormalizeBinaryLiterals(del_node.condition, sql, normalized_nodes, 0, true); }
 			}
 		}
 		phase = "bind";
 		auto binder = Binder::CreateBinder(context);
-		case_insensitive_map_t<BoundParameterData> parameter_data;
+		identifier_map_t<BoundParameterData> parameter_data;
 		BoundParameterMap parameters(parameter_data);
 		binder->SetParameters(parameters);
 		auto bound = binder->Bind(stmt);
@@ -832,7 +868,7 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		for (auto &parameter : parameters.GetParameters()) {
 			if (!SupportedType(parameter.second->return_type)) { Reject(); }
 			if (!first) { result->document += ","; } first = false;
-			result->document += "{\"index\":" + parameter.first + ",\"type\":" + QuoteJSON(parameter.second->return_type.ToString()) + "}";
+			result->document += "{\"index\":" + parameter.first.GetIdentifierName() + ",\"type\":" + QuoteJSON(parameter.second->return_type.ToString()) + "}";
 		}
 		result->document += "],\"bound_plan\":" + ExportPlan(*bound.plan, table, budget, 0) + "}";
 		if (result->document.size() > 4 * 1024 * 1024) { Reject(); }
@@ -870,22 +906,22 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 }
 
 static unique_ptr<FunctionData> BindProbe(ClientContext &context, TableFunctionBindInput &input,
-                                         vector<LogicalType> &types, vector<string> &names) {
+                                         vector<LogicalType> &types, vector<Identifier> &names) {
     return BindFacts(context, input, types, names, false);
 }
 
 static unique_ptr<FunctionData> BindPostgresMutation(ClientContext &context, TableFunctionBindInput &input,
-                                         vector<LogicalType> &types, vector<string> &names) {
+                                         vector<LogicalType> &types, vector<Identifier> &names) {
     return BindFacts(context, input, types, names, true);
 }
 
 static unique_ptr<FunctionData> BindRelationalMutation(ClientContext &context, TableFunctionBindInput &input,
-                                         vector<LogicalType> &types, vector<string> &names) {
+                                         vector<LogicalType> &types, vector<Identifier> &names) {
     return BindFacts(context, input, types, names, true, true);
 }
 
 static unique_ptr<FunctionData> BindRelationalMutationWithDiagnostics(ClientContext &context, TableFunctionBindInput &input,
-                                         vector<LogicalType> &types, vector<string> &names) {
+                                         vector<LogicalType> &types, vector<Identifier> &names) {
     return BindFacts(context, input, types, names, true, true, true);
 }
 
@@ -899,7 +935,7 @@ static void ExecuteProbe(ClientContext &, TableFunctionInput &input, DataChunk &
 	auto &state = input.global_state->Cast<MutationProbeState>();
 	if (state.emitted) { return; }
 	state.emitted = true;
-	output.SetValue(0, 0, Value(input.bind_data->Cast<MutationProbeData>().document));
+	output.data[0].SetValue(0, Value(input.bind_data->Cast<MutationProbeData>().document));
 	output.SetCardinality(1);
 }
 

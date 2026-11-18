@@ -53,7 +53,7 @@ public:
 };
 
 unique_ptr<FunctionData> PgShowAllSettingsBind(ClientContext &context, TableFunctionBindInput &input,
-                                                      vector<LogicalType> &return_types, vector<string> &names) {
+                                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("name");
 	return_types.emplace_back(LogicalType::VARCHAR);
@@ -116,23 +116,23 @@ void pgShowAllSettingsFunction(ClientContext &context, TableFunctionInput &input
 	}
 
 	output.SetCardinality(1);
-	auto name_vector = FlatVector::GetData<string_t>(output.data[0]);
-	auto setting_vector = FlatVector::GetData<string_t>(output.data[1]);
-	auto unit_vector = FlatVector::GetData<string_t>(output.data[2]);
-	auto category_vector = FlatVector::GetData<string_t>(output.data[3]);
-	auto short_desc_vector = FlatVector::GetData<string_t>(output.data[4]);
-	auto extra_desc_vector = FlatVector::GetData<string_t>(output.data[5]);
-	auto context_vector = FlatVector::GetData<string_t>(output.data[6]);
-	auto vartype_vector = FlatVector::GetData<string_t>(output.data[7]);
-	auto source_vector = FlatVector::GetData<string_t>(output.data[8]);
-	auto min_val_vector = FlatVector::GetData<string_t>(output.data[9]);
-	auto max_val_vector = FlatVector::GetData<string_t>(output.data[10]);
-	auto enumvals_vector = FlatVector::GetData<string_t>(output.data[11]);
-	auto boot_val_vector = FlatVector::GetData<string_t>(output.data[12]);
-	auto reset_val_vector = FlatVector::GetData<string_t>(output.data[13]);
-	auto sourcefile_vector = FlatVector::GetData<string_t>(output.data[14]);
-	auto sourceline_vector = FlatVector::GetData<int32_t>(output.data[15]);
-	auto pending_restart_vector = FlatVector::GetData<string_t>(output.data[16]);
+	auto name_vector = FlatVector::GetDataMutable<string_t>(output.data[0]);
+	auto setting_vector = FlatVector::GetDataMutable<string_t>(output.data[1]);
+	auto unit_vector = FlatVector::GetDataMutable<string_t>(output.data[2]);
+	auto category_vector = FlatVector::GetDataMutable<string_t>(output.data[3]);
+	auto short_desc_vector = FlatVector::GetDataMutable<string_t>(output.data[4]);
+	auto extra_desc_vector = FlatVector::GetDataMutable<string_t>(output.data[5]);
+	auto context_vector = FlatVector::GetDataMutable<string_t>(output.data[6]);
+	auto vartype_vector = FlatVector::GetDataMutable<string_t>(output.data[7]);
+	auto source_vector = FlatVector::GetDataMutable<string_t>(output.data[8]);
+	auto min_val_vector = FlatVector::GetDataMutable<string_t>(output.data[9]);
+	auto max_val_vector = FlatVector::GetDataMutable<string_t>(output.data[10]);
+	auto enumvals_vector = FlatVector::GetDataMutable<string_t>(output.data[11]);
+	auto boot_val_vector = FlatVector::GetDataMutable<string_t>(output.data[12]);
+	auto reset_val_vector = FlatVector::GetDataMutable<string_t>(output.data[13]);
+	auto sourcefile_vector = FlatVector::GetDataMutable<string_t>(output.data[14]);
+	auto sourceline_vector = FlatVector::GetDataMutable<int32_t>(output.data[15]);
+	auto pending_restart_vector = FlatVector::GetDataMutable<string_t>(output.data[16]);
 
 	name_vector[0] = "bytea_output";
 	setting_vector[0] = "hex";

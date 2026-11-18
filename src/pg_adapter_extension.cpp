@@ -23,7 +23,7 @@ extern void RegisterMutationBindingProbe(ExtensionLoader &loader);
 #endif
 
 extern unique_ptr<FunctionData> PgShowAllSettingsBind(ClientContext &context, TableFunctionBindInput &input,
-                                                      vector<LogicalType> &return_types, vector<string> &names);
+                                                      vector<LogicalType> &return_types, vector<Identifier> &names);
 
 extern unique_ptr<GlobalTableFunctionState> PgShowAllSettingsInit(ClientContext &context,
                                                                   TableFunctionInitInput &input);
@@ -50,25 +50,23 @@ static void LoadInternal(ExtensionLoader &loader) {
 #endif
 	auto pg_adapter_scalar_function =
 	    ScalarFunction("pg_adapter", {LogicalType::VARCHAR}, LogicalType::VARCHAR, PGAdapterScalarFun);
-	pg_adapter_scalar_function.stability = FunctionStability::CONSISTENT;
+	pg_adapter_scalar_function.SetStability(FunctionStability::CONSISTENT);
 	loader.RegisterFunction(pg_adapter_scalar_function);
 
 	auto set_config_scalar_function =
 	    ScalarFunction("set_config", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN},
 	                   LogicalType::VARCHAR, setConfigScalarFun);
-	set_config_scalar_function.stability = FunctionStability::CONSISTENT;
+	set_config_scalar_function.SetStability(FunctionStability::CONSISTENT);
 	loader.RegisterFunction(set_config_scalar_function);
 
 	auto pg_encoding_to_char_scalar_function =
-	ScalarFunction("pg_encoding_to_char", {LogicalType::INTEGER},
-					LogicalType::VARCHAR, pgEncodingToCharScalarFun);
-	pg_encoding_to_char_scalar_function.stability = FunctionStability::CONSISTENT;
+	    ScalarFunction("pg_encoding_to_char", {LogicalType::INTEGER}, LogicalType::VARCHAR, pgEncodingToCharScalarFun);
+	pg_encoding_to_char_scalar_function.SetStability(FunctionStability::CONSISTENT);
 	loader.RegisterFunction(pg_encoding_to_char_scalar_function);
 
-	auto pg_tablespace_location_scalar_function =
-	ScalarFunction("pg_tablespace_location", {LogicalType::INTEGER},
-					LogicalType::VARCHAR, pgTablespaceLocationScalarFun);
-	pg_tablespace_location_scalar_function.stability = FunctionStability::CONSISTENT;
+	auto pg_tablespace_location_scalar_function = ScalarFunction(
+	    "pg_tablespace_location", {LogicalType::INTEGER}, LogicalType::VARCHAR, pgTablespaceLocationScalarFun);
+	pg_tablespace_location_scalar_function.SetStability(FunctionStability::CONSISTENT);
 	loader.RegisterFunction(pg_tablespace_location_scalar_function);
 
 	auto pg_show_all_settings_table_function = TableFunction("pg_show_all_settings", {}, pgShowAllSettingsFunction, PgShowAllSettingsBind,
