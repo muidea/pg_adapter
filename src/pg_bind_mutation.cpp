@@ -275,7 +275,8 @@ static bool SupportedParsedCast(const LogicalType &type) {
 	if (!expr.GetCatalog().empty() || !expr.GetSchema().empty() || !expr.GetChildren().empty()) { return false; }
 	auto name = StringUtil::Upper(expr.GetTypeName());
 	return name == "BOOLEAN" || name == "SMALLINT" || name == "INTEGER" || name == "BIGINT" || name == "VARCHAR" ||
-	       name == "DATE" || name == "TIMESTAMP" || name == "UUID" || name == "TIME" ||
+	       name == "DATE" || name == "TIMESTAMP" || name == "TIMESTAMP WITH TIME ZONE" || name == "TIMESTAMPTZ" ||
+	       name == "UUID" || name == "TIME" ||
 	       name == "FLOAT" || name == "REAL" || name == "FLOAT4" || name == "DOUBLE" || name == "FLOAT8" ||
 	       name == "BLOB" || name == "BYTEA" || name == "TINYINT";
 }
@@ -414,7 +415,7 @@ static const Expression &ComparisonOperand(const Expression &expr) {
 	return *input;
 }
 
-static string ExportExpression(const Expression &expr, ExportBudget &budget, idx_t depth) {
+static string ExportExpression(const Expression &expr, ExportBudget &budget, idx_t depth, bool allow_oracle_int_decimal = false) {
 	budget.Check(depth);
 	auto effective_type = ExportType(expr);
 	string result = "{\"type\":" + QuoteJSON(effective_type.ToString());
@@ -422,11 +423,28 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 	case ExpressionClass::BOUND_FUNCTION: {
 		auto &fn = expr.Cast<BoundFunctionExpression>();
 		auto id = effective_type.id();
-		if ((fn.function.name != "+" && fn.function.name != "-" && fn.function.name != "*") || fn.children.size() != 2 ||
-		    (id != LogicalTypeId::SMALLINT && id != LogicalTypeId::INTEGER && id != LogicalTypeId::BIGINT) ||
-		    ExportType(*fn.children[0]) != effective_type || ExportType(*fn.children[1]) != effective_type) { Reject(); }
+		if ((fn.function.name != "+" && fn.function.name != "-" && fn.function.name != "*") || fn.children.size() != 2) {
+			Reject();
+		}
+		auto lt = ExportType(*fn.children[0]);
+		auto rt = ExportType(*fn.children[1]);
+		bool valid_int = (id == LogicalTypeId::SMALLINT || id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT) &&
+		                 lt == effective_type && rt == effective_type;
+		bool valid_oracle_dec = false;
+		if (!valid_int && allow_oracle_int_decimal && id == LogicalTypeId::DECIMAL && DecimalType::GetScale(effective_type) == 0) {
+			auto ew = DecimalType::GetWidth(effective_type);
+			valid_oracle_dec = ew >= 1 && ew <= 38 &&
+			                   lt.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(lt) == 0 &&
+			                   DecimalType::GetWidth(lt) >= 1 && DecimalType::GetWidth(lt) <= ew &&
+			                   rt.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(rt) == 0 &&
+			                   DecimalType::GetWidth(rt) >= 1 && DecimalType::GetWidth(rt) <= ew;
+		}
+		if (!valid_int && !valid_oracle_dec) {
+			Reject();
+		}
 		result += ",\"kind\":\"arithmetic\",\"operator\":" + QuoteJSON(fn.function.name) + ",\"arguments\":[";
-		result += ExportExpression(*fn.children[0], budget, depth + 1) + "," + ExportExpression(*fn.children[1], budget, depth + 1) + "]";
+		result += ExportExpression(*fn.children[0], budget, depth + 1, allow_oracle_int_decimal) + "," +
+		          ExportExpression(*fn.children[1], budget, depth + 1, allow_oracle_int_decimal) + "]";
 		break;
 	}
 	case ExpressionClass::BOUND_CASE: {
@@ -435,9 +453,9 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		result += ",\"kind\":\"case\",\"arguments\":[";
 		for (auto &check : c.case_checks) {
 			if (ExportType(*check.when_expr).id() != LogicalTypeId::BOOLEAN || ExportType(*check.then_expr) != effective_type) { Reject(); }
-			result += ExportExpression(*check.when_expr, budget, depth + 1) + "," + ExportExpression(*check.then_expr, budget, depth + 1) + ",";
+			result += ExportExpression(*check.when_expr, budget, depth + 1, allow_oracle_int_decimal) + "," + ExportExpression(*check.then_expr, budget, depth + 1, allow_oracle_int_decimal) + ",";
 		}
-		result += ExportExpression(*c.else_expr, budget, depth + 1) + "]";
+		result += ExportExpression(*c.else_expr, budget, depth + 1, allow_oracle_int_decimal) + "]";
 		break;
 	}
 	case ExpressionClass::BOUND_CONSTANT: {
@@ -461,7 +479,7 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		auto &cast = expr.Cast<BoundCastExpression>();
 		if (cast.try_cast) { Reject(); }
 		result += ",\"kind\":\"cast\",\"source_type\":" + QuoteJSON(ExportType(*cast.child).ToString());
-		result += ",\"child\":" + ExportExpression(*cast.child, budget, depth + 1);
+		result += ",\"child\":" + ExportExpression(*cast.child, budget, depth + 1, allow_oracle_int_decimal);
 		break;
 	}
 	case ExpressionClass::BOUND_COLUMN_REF: {
@@ -479,7 +497,7 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		auto &comparison = expr.Cast<BoundComparisonExpression>();
 		if (!SupportedComparison(comparison.GetExpressionType())) { Reject(); }
 		result += ",\"kind\":\"comparison\",\"operator\":" + QuoteJSON(ExpressionTypeToOperator(comparison.GetExpressionType()));
-		result += ",\"arguments\":[" + ExportExpression(ComparisonOperand(*comparison.left), budget, depth + 1) + "," + ExportExpression(ComparisonOperand(*comparison.right), budget, depth + 1) + "]";
+		result += ",\"arguments\":[" + ExportExpression(ComparisonOperand(*comparison.left), budget, depth + 1, allow_oracle_int_decimal) + "," + ExportExpression(ComparisonOperand(*comparison.right), budget, depth + 1, allow_oracle_int_decimal) + "]";
 		break;
 	}
 	case ExpressionClass::BOUND_CONJUNCTION: {
@@ -488,7 +506,7 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		bool first = true;
 		for (auto &child : conjunction.children) {
 			if (!first) { result += ","; } first = false;
-			result += ExportExpression(*child, budget, depth + 1);
+			result += ExportExpression(*child, budget, depth + 1, allow_oracle_int_decimal);
 		}
 		result += "]";
 		break;
@@ -502,7 +520,7 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 			for (auto &child : op.children) {
 				if (ExportType(*child) != effective_type) { Reject(); }
 				if (!first) { result += ","; } first = false;
-				result += ExportExpression(*child, budget, depth + 1);
+				result += ExportExpression(*child, budget, depth + 1, allow_oracle_int_decimal);
 			}
 			result += "]";
 		} else if (SupportedMembership(op.GetExpressionType())) {
@@ -513,13 +531,13 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 			bool first = true;
 			for (auto &child : op.children) {
 				if (!first) { result += ","; } first = false;
-				result += ExportExpression(ComparisonOperand(*child), budget, depth + 1);
+				result += ExportExpression(ComparisonOperand(*child), budget, depth + 1, allow_oracle_int_decimal);
 			}
 			result += "]";
 		} else {
 			if (!SupportedUnary(op.GetExpressionType()) || op.children.size() != 1) { Reject(); }
 			result += ",\"kind\":\"unary\",\"operator\":" + QuoteJSON(UnaryName(op.GetExpressionType()));
-			result += ",\"arguments\":[" + ExportExpression(*op.children[0], budget, depth + 1) + "]";
+			result += ",\"arguments\":[" + ExportExpression(*op.children[0], budget, depth + 1, allow_oracle_int_decimal) + "]";
 		}
 		break;
 	}
@@ -527,9 +545,9 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 		auto &between = expr.Cast<BoundBetweenExpression>();
 		if (!between.lower_inclusive || !between.upper_inclusive) { Reject(); }
 		result += ",\"kind\":\"between\",\"operator\":\"BETWEEN\",\"arguments\":[";
-		result += ExportExpression(ComparisonOperand(*between.input), budget, depth + 1) + ",";
-		result += ExportExpression(ComparisonOperand(*between.lower), budget, depth + 1) + ",";
-		result += ExportExpression(ComparisonOperand(*between.upper), budget, depth + 1) + "]";
+		result += ExportExpression(ComparisonOperand(*between.input), budget, depth + 1, allow_oracle_int_decimal) + ",";
+		result += ExportExpression(ComparisonOperand(*between.lower), budget, depth + 1, allow_oracle_int_decimal) + ",";
+		result += ExportExpression(ComparisonOperand(*between.upper), budget, depth + 1, allow_oracle_int_decimal) + "]";
 		break;
 	}
 	default: Reject();
@@ -537,7 +555,7 @@ static string ExportExpression(const Expression &expr, ExportBudget &budget, idx
 	return result + "}";
 }
 
-static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, ExportBudget &budget, idx_t depth) {
+static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, ExportBudget &budget, idx_t depth, bool allow_oracle_int_decimal = false) {
 	budget.Check(depth);
 	if (op.type != LogicalOperatorType::LOGICAL_INSERT && op.type != LogicalOperatorType::LOGICAL_PROJECTION &&
 	    op.type != LogicalOperatorType::LOGICAL_EXPRESSION_GET && op.type != LogicalOperatorType::LOGICAL_DUMMY_SCAN &&
@@ -549,7 +567,7 @@ static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, E
 	bool first = true;
 	for (auto &expr : op.expressions) {
 		if (!first) { result += ","; } first = false;
-		result += ExportExpression(*expr, budget, depth + 1);
+		result += ExportExpression(*expr, budget, depth + 1, allow_oracle_int_decimal);
 	}
 	result += "]";
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
@@ -594,7 +612,7 @@ static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, E
 			bool first_value = true;
 			for (auto &expr : row) {
 				if (!first_value) { result += ","; } first_value = false;
-				result += ExportExpression(*expr, budget, depth + 1);
+				result += ExportExpression(*expr, budget, depth + 1, allow_oracle_int_decimal);
 			}
 			result += "]";
 		}
@@ -604,7 +622,7 @@ static string ExportPlan(const LogicalOperator &op, TableCatalogEntry &target, E
 	first = true;
 	for (auto &child : op.children) {
 		if (!first) { result += ","; } first = false;
-		result += ExportPlan(*child, target, budget, depth + 1);
+		result += ExportPlan(*child, target, budget, depth + 1, allow_oracle_int_decimal);
 	}
 	return result + "]}";
 }
@@ -713,7 +731,10 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		auto product = table.ParentCatalog().GetCatalogType();
 		if (coordinated && product != "postgres" && (!relational || (product != "mysql" && product != "sqlserver" && product != "oracle" && product != "odbc_catalog"))) { Reject(); }
         if (!returning_column.empty()) {
-            if (product != "postgres" && product != "mysql") { Reject("statement_shape", "unknown", "returning"); }
+            if (product != "postgres" && product != "mysql" && product != "sqlserver" && product != "oracle" &&
+                product != "odbc_catalog") {
+                Reject("statement_shape", "unknown", "returning");
+            }
             auto &column = table.GetColumns().GetColumn(returning_column);
             if (!SupportedType(column.Type())) { Reject("type", TypeFamily(column.Type())); }
             returning_column = column.Name();
@@ -732,13 +753,23 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			                     constraint->type != ConstraintType::UNIQUE) && !source_enforced_mysql)) { Reject(); }
 		}
 		// Untouched types do not participate in UPDATE/DELETE expression
-		// conversion. Keep all columns in the descriptor; every actual scan,
-		// assignment and expression is validated by ExportPlan and by the
-		// source association. INSERT still accounts for every omitted column.
-		auto opaque_columns = coordinated && (product == "postgres" || product == "mysql") && operation != "INSERT";
+		// conversion, nor in new-relational INSERTs when omitted from target columns.
+		// Keep all columns in the descriptor; every actual scan, assignment and
+		// expression is validated by ExportPlan and by the source association.
+		bool is_new_relational = coordinated && (product == "sqlserver" || product == "oracle" || product == "odbc_catalog");
+		auto opaque_columns = coordinated && (product == "postgres" || product == "mysql" || is_new_relational) && operation != "INSERT";
+		case_insensitive_set_t insert_inputs;
+		if (is_new_relational && operation == "INSERT") {
+			for (auto &col_name : input_columns) {
+				insert_inputs.insert(col_name);
+			}
+		}
 		for (auto &column : table.GetColumns().Logical()) {
 			if (column.HasDefaultValue()) { Reject("default", TypeFamily(column.Type())); }
-			if (!opaque_columns && !SupportedType(column.Type())) { Reject("type", TypeFamily(column.Type())); }
+			bool omitted_opaque = is_new_relational && operation == "INSERT" && insert_inputs.find(column.Name()) == insert_inputs.end();
+			if (!opaque_columns && !omitted_opaque && !SupportedType(column.Type())) {
+				Reject("type", TypeFamily(column.Type()));
+			}
 		}
 		if (coordinated && product == "mysql") {
 			if (operation == "INSERT") {
@@ -832,9 +863,9 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		for (auto &parameter : parameters.GetParameters()) {
 			if (!SupportedType(parameter.second->return_type)) { Reject(); }
 			if (!first) { result->document += ","; } first = false;
-			result->document += "{\"index\":" + parameter.first + ",\"type\":" + QuoteJSON(parameter.second->return_type.ToString()) + "}";
+			result->document += "{\"index\":" + parameter.first + ",\"type\":" + QuoteJSON(CanonicalType(parameter.second->return_type).ToString()) + "}";
 		}
-		result->document += "],\"bound_plan\":" + ExportPlan(*bound.plan, table, budget, 0) + "}";
+		result->document += "],\"bound_plan\":" + ExportPlan(*bound.plan, table, budget, 0, coordinated && product == "oracle") + "}";
 		if (result->document.size() > 4 * 1024 * 1024) { Reject(); }
 		types.emplace_back(LogicalType::VARCHAR); names.emplace_back("binding");
 		return std::move(result);
