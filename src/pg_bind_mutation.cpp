@@ -206,6 +206,29 @@ static void NormalizeBinaryLiterals(unique_ptr<ParsedExpression> &expr, const st
 			if (StringValue::Get(value) != "x" + encoded) { Reject("expression", "binary", "expression"); }
 			binary = true;
 		}
+	} else if (expr->GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast = expr->Cast<CastExpression>();
+		bool target_binary = cast.cast_type.id() == LogicalTypeId::BLOB;
+		if (!target_binary && cast.cast_type.id() == LogicalTypeId::UNBOUND) {
+			auto &parsed = *UnboundType::GetTypeExpression(cast.cast_type);
+			if (parsed.GetExpressionClass() == ExpressionClass::TYPE) {
+				auto &type_expr = parsed.Cast<TypeExpression>();
+				auto name = StringUtil::Upper(type_expr.GetTypeName());
+				target_binary = type_expr.GetCatalog().empty() && type_expr.GetSchema().empty() &&
+				                type_expr.GetChildren().empty() && (name == "BYTEA" || name == "BLOB");
+			}
+		}
+		if (!cast.try_cast && target_binary && cast.child &&
+		    cast.child->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto &value = cast.child->Cast<ConstantExpression>().value;
+			if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR) {
+				auto text = StringValue::Get(value);
+				if (text.size() >= 2 && text[0] == '\\' && (text[1] == 'x' || text[1] == 'X')) {
+					encoded = text.substr(2);
+					binary = true;
+				}
+			}
+		}
 	} else if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &fn = expr->Cast<FunctionExpression>();
 		if (fn.function_name == "decode" && fn.catalog.empty() && fn.schema.empty() && !fn.is_operator && !fn.distinct &&
@@ -265,6 +288,135 @@ static void NormalizeWideDecimalLiteral(unique_ptr<ParsedExpression> &expr, cons
 	auto literal = make_uniq<ConstantExpression>(Value(text));
 	literal->query_location = expr->query_location;
 	expr = make_uniq<CastExpression>(target, std::move(literal));
+}
+
+static bool FindWideDecimalColumnType(const ParsedExpression &expr, const TableCatalogEntry &table, LogicalType &out,
+                                      idx_t depth = 0) {
+	if (depth > 64) { return false; }
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF: {
+		auto &col_ref = expr.Cast<ColumnRefExpression>();
+		if (col_ref.IsQualified() &&
+		    (col_ref.column_names.size() != 2 || !StringUtil::CIEquals(col_ref.GetTableName(), table.name))) {
+			return false;
+		}
+		const auto &col_name = col_ref.GetColumnName();
+		if (!table.GetColumns().ColumnExists(col_name)) { return false; }
+		const auto &col_type = table.GetColumns().GetColumn(col_name).Type();
+		if (MySQLWideDecimal(col_type)) {
+			out = col_type;
+			return true;
+		}
+		return false;
+	}
+	case ExpressionClass::CAST: {
+		auto &cast = expr.Cast<CastExpression>();
+		return cast.child && FindWideDecimalColumnType(*cast.child, table, out, depth + 1);
+	}
+	case ExpressionClass::OPERATOR: {
+		if (expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) { return false; }
+		auto &op = expr.Cast<OperatorExpression>();
+		for (auto &child : op.children) {
+			if (child && FindWideDecimalColumnType(*child, table, out, depth + 1)) { return true; }
+		}
+		return false;
+	}
+	case ExpressionClass::CASE: {
+		auto &c = expr.Cast<CaseExpression>();
+		for (auto &check : c.case_checks) {
+			if (check.then_expr && FindWideDecimalColumnType(*check.then_expr, table, out, depth + 1)) { return true; }
+		}
+		return c.else_expr && FindWideDecimalColumnType(*c.else_expr, table, out, depth + 1);
+	}
+	default:
+		return false;
+	}
+}
+
+static bool SupportedUnary(ExpressionType type);
+static bool SupportedMembership(ExpressionType type);
+
+static void NormalizeWideDecimalValueTree(unique_ptr<ParsedExpression> &expr, const LogicalType &target,
+                                          const TableCatalogEntry &table, const string &sql, idx_t &nodes,
+                                          idx_t depth = 0);
+
+static void NormalizeWideDecimalPredicateTree(unique_ptr<ParsedExpression> &expr, const TableCatalogEntry &table,
+                                              const string &sql, idx_t &nodes, idx_t depth = 0) {
+	if (!expr) { return; }
+	if (++nodes > 16384 || depth > 64) { Reject("budget"); }
+	switch (expr->GetExpressionClass()) {
+	case ExpressionClass::CONJUNCTION: {
+		auto &conj = expr->Cast<ConjunctionExpression>();
+		for (auto &child : conj.children) { NormalizeWideDecimalPredicateTree(child, table, sql, nodes, depth + 1); }
+		return;
+	}
+	case ExpressionClass::OPERATOR: {
+		auto &op = expr->Cast<OperatorExpression>();
+		if (SupportedUnary(op.GetExpressionType())) {
+			if (!op.children.empty()) { NormalizeWideDecimalPredicateTree(op.children[0], table, sql, nodes, depth + 1); }
+		} else if (SupportedMembership(op.GetExpressionType()) && !op.children.empty()) {
+			LogicalType target(LogicalTypeId::SQLNULL);
+			if (op.children[0]) { FindWideDecimalColumnType(*op.children[0], table, target); }
+			for (idx_t i = 0; i < op.children.size(); i++) {
+				NormalizeWideDecimalValueTree(op.children[i], target, table, sql, nodes, depth + 1);
+			}
+		}
+		return;
+	}
+	case ExpressionClass::COMPARISON: {
+		auto &cmp = expr->Cast<ComparisonExpression>();
+		LogicalType target(LogicalTypeId::SQLNULL);
+		if (!cmp.left || !FindWideDecimalColumnType(*cmp.left, table, target)) {
+			if (cmp.right) { FindWideDecimalColumnType(*cmp.right, table, target); }
+		}
+		NormalizeWideDecimalValueTree(cmp.left, target, table, sql, nodes, depth + 1);
+		NormalizeWideDecimalValueTree(cmp.right, target, table, sql, nodes, depth + 1);
+		return;
+	}
+	case ExpressionClass::BETWEEN: {
+		auto &between = expr->Cast<BetweenExpression>();
+		LogicalType target(LogicalTypeId::SQLNULL);
+		if (between.input) { FindWideDecimalColumnType(*between.input, table, target); }
+		NormalizeWideDecimalValueTree(between.input, target, table, sql, nodes, depth + 1);
+		NormalizeWideDecimalValueTree(between.lower, target, table, sql, nodes, depth + 1);
+		NormalizeWideDecimalValueTree(between.upper, target, table, sql, nodes, depth + 1);
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+static void NormalizeWideDecimalValueTree(unique_ptr<ParsedExpression> &expr, const LogicalType &target,
+                                          const TableCatalogEntry &table, const string &sql, idx_t &nodes,
+                                          idx_t depth) {
+	if (!expr) { return; }
+	if (++nodes > 16384 || depth > 64) { Reject("budget"); }
+	switch (expr->GetExpressionClass()) {
+	case ExpressionClass::CONSTANT:
+		if (MySQLWideDecimal(target)) { NormalizeWideDecimalLiteral(expr, target, sql); }
+		return;
+	case ExpressionClass::OPERATOR: {
+		if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+			auto &op = expr->Cast<OperatorExpression>();
+			for (auto &child : op.children) {
+				NormalizeWideDecimalValueTree(child, target, table, sql, nodes, depth + 1);
+			}
+		}
+		return;
+	}
+	case ExpressionClass::CASE: {
+		auto &c = expr->Cast<CaseExpression>();
+		for (auto &check : c.case_checks) {
+			NormalizeWideDecimalPredicateTree(check.when_expr, table, sql, nodes, depth + 1);
+			NormalizeWideDecimalValueTree(check.then_expr, target, table, sql, nodes, depth + 1);
+		}
+		NormalizeWideDecimalValueTree(c.else_expr, target, table, sql, nodes, depth + 1);
+		return;
+	}
+	default:
+		return;
+	}
 }
 
 static bool SupportedParsedCast(const LogicalType &type) {
@@ -406,7 +558,7 @@ static const Expression &ComparisonOperand(const Expression &expr) {
 	if (fn.function.name != "mysql_exact_decimal" || fn.children.size() != 1 ||
 	    expr.return_type.id() != LogicalTypeId::VARCHAR) { return expr; }
 	const Expression *input = fn.children[0].get();
-	if (input->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+	if (!MySQLWideDecimal(input->return_type) && input->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
 		auto &cast = input->Cast<BoundCastExpression>();
 		if (cast.try_cast || cast.return_type.id() != LogicalTypeId::VARCHAR || cast.return_type.HasAlias()) { Reject(); }
 		input = cast.child.get();
@@ -772,26 +924,36 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			}
 		}
 		if (coordinated && product == "mysql") {
+			idx_t wide_nodes = 0;
 			if (operation == "INSERT") {
 				auto &insert = stmt.Cast<InsertStatement>();
 				for (auto &row : insert.GetValuesList()->values) {
 					if (row.size() != input_columns.size()) { Reject("statement_shape", "unknown", "values"); }
 					for (idx_t i = 0; i < row.size(); i++) {
 						NormalizeBinaryLiterals(row[i], sql, normalized_nodes, 0, true);
-						NormalizeWideDecimalLiteral(row[i], table.GetColumns().GetColumn(input_columns[i]).Type(), sql);
+						NormalizeWideDecimalValueTree(row[i], table.GetColumns().GetColumn(input_columns[i]).Type(),
+						                              table, sql, wide_nodes);
 					}
 				}
 			} else if (operation == "UPDATE") {
 				auto &update = stmt.Cast<UpdateStatement>();
 				if (update.set_info->expressions.size() != input_columns.size()) { Reject("statement_shape"); }
-				if (update.set_info->condition) { NormalizeBinaryLiterals(update.set_info->condition, sql, normalized_nodes, 0, true); }
+				if (update.set_info->condition) {
+					NormalizeBinaryLiterals(update.set_info->condition, sql, normalized_nodes, 0, true);
+					NormalizeWideDecimalPredicateTree(update.set_info->condition, table, sql, wide_nodes);
+				}
 				for (idx_t i = 0; i < input_columns.size(); i++) {
 					NormalizeBinaryLiterals(update.set_info->expressions[i], sql, normalized_nodes, 0, true);
-					NormalizeWideDecimalLiteral(update.set_info->expressions[i], table.GetColumns().GetColumn(input_columns[i]).Type(), sql);
+					NormalizeWideDecimalValueTree(update.set_info->expressions[i],
+					                              table.GetColumns().GetColumn(input_columns[i]).Type(), table, sql,
+					                              wide_nodes);
 				}
 			} else if (operation == "DELETE") {
 				auto &del = stmt.Cast<DeleteStatement>();
-				if (del.condition) { NormalizeBinaryLiterals(del.condition, sql, normalized_nodes, 0, true); }
+				if (del.condition) {
+					NormalizeBinaryLiterals(del.condition, sql, normalized_nodes, 0, true);
+					NormalizeWideDecimalPredicateTree(del.condition, table, sql, wide_nodes);
+				}
 			}
 		}
 		phase = "bind";
