@@ -17,6 +17,7 @@ namespace duckdb {
 
 // Shared local signature inspection is packaged here for all scanners.
 extern void RegisterLocalExtensionContract(ExtensionLoader &loader);
+extern void RegisterPgCompatMath(ExtensionLoader &loader);
 
 #ifdef PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL
 extern void RegisterMutationBindingProbe(ExtensionLoader &loader);
@@ -52,6 +53,7 @@ static void OctetLengthVarcharFun(DataChunk &args, ExpressionState &state, Vecto
 
 static void LoadInternal(ExtensionLoader &loader) {
 	RegisterLocalExtensionContract(loader);
+	RegisterPgCompatMath(loader);
 #ifdef PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL
 	RegisterMutationBindingProbe(loader);
 #endif
