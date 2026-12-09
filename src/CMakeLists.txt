@@ -7,6 +7,7 @@ add_library(
   local_catalog_inspector.cpp
   pg_show_all_settings.cpp
   pg_encoding_to_char.cpp
+  pg_compat_math.cpp
   pg_tablespace_location.cpp
   set_config.cpp)
 
