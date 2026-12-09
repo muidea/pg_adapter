@@ -44,6 +44,13 @@ inline void PGAdapterScalarFun(DataChunk &args, ExpressionState &state, Vector &
 	});
 }
 
+// PG octet_length(text/varchar) returns raw UTF-8 byte length, matching string_t::GetSize().
+static void OctetLengthVarcharFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &input = args.data[0];
+	UnaryExecutor::Execute<string_t, int64_t>(input, result, args.size(),
+	                                          [&](string_t val) { return static_cast<int64_t>(val.GetSize()); });
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
 	RegisterLocalExtensionContract(loader);
 	RegisterLocalCatalogInspector(loader);
@@ -77,6 +84,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                                    PgShowAllSettingsInit);
 	//pg_show_all_settings_table_function.stability = FunctionStability::CONSISTENT;
 	loader.RegisterFunction(pg_show_all_settings_table_function);
+
+	auto octet_length_varchar =
+	    ScalarFunction("octet_length", {LogicalType::VARCHAR}, LogicalType::BIGINT, OctetLengthVarcharFun);
+	octet_length_varchar.stability = FunctionStability::CONSISTENT;
+	loader.AddFunctionOverload(std::move(octet_length_varchar));
 }
 
 void PgAdapterExtension::Load(ExtensionLoader &loader) {

@@ -57,6 +57,32 @@ int main() {
 		        "CASE WHEN i%11=0 THEN NULL ELSE true END) actual, "
 		        "CASE WHEN i%5=0 OR i%7=0 OR i%11=0 THEN NULL "
 		        "ELSE repeat('筛选长值', 12)||i::VARCHAR END expected FROM range(12000) r(i) WHERE i%3<>0)");
+#ifdef PG_ADAPTER_EXTENSION_PATH
+		{
+			DBConfig ext_config;
+			ext_config.SetOptionByName("allow_unsigned_extensions", Value(true));
+			ext_config.SetOptionByName("autoload_known_extensions", Value(false));
+			ext_config.SetOptionByName("autoinstall_known_extensions", Value(false));
+			DuckDB ext_db(nullptr, &ext_config);
+			Connection ext_conn(ext_db);
+			auto load_res = ext_conn.Query(string("LOAD '") + PG_ADAPTER_EXTENSION_PATH + "'");
+			if (load_res->HasError()) {
+				throw std::runtime_error("加载 pg_adapter 扩展失败: " + load_res->GetError());
+			}
+			Require(ext_conn, "SELECT octet_length('日班开班前点检与料筒清理') = 36");
+			Require(ext_conn, "SELECT octet_length(CAST('日班开班前点检与料筒清理' AS VARCHAR)) = 36");
+			Require(ext_conn, "SELECT octet_length(CAST('abc' AS VARCHAR)) = 3");
+			Require(ext_conn, "SELECT octet_length(CAST('' AS VARCHAR)) = 0");
+			Require(ext_conn, "SELECT octet_length(CAST(NULL AS VARCHAR)) IS NULL");
+			Require(ext_conn, "SELECT octet_length(chr(1)) = 1");
+			Require(ext_conn, "SELECT octet_length(chr(1) || '\\x01') = 5");
+			Require(ext_conn, "SELECT octet_length('\\x01\\x02'::BLOB) = 2");
+			Require(ext_conn,
+			        "SELECT count(*)=5000 AND bool_and(octet_length(v)=expected_bytes) FROM ("
+			        "SELECT repeat('中文A', 5)||i::VARCHAR v, 35 + length(i::VARCHAR) expected_bytes "
+			        "FROM range(5000) r(i))");
+		}
+#endif
 		std::cout << "PASS: adapter 多 chunk、长 Unicode、常量、筛选、NULL、排序及聚合" << std::endl;
 		return 0;
 	} catch (const std::exception &error) {
