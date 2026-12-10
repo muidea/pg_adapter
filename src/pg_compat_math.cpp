@@ -1,12 +1,17 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/numeric_utils.hpp"
+#include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/operator/multiply.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
+#include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -16,6 +21,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace duckdb {
@@ -131,6 +137,42 @@ struct U256 {
 			carry = prod >> 32;
 		}
 		return carry == 0;
+	}
+
+	bool AddU256(const U256 &rhs) {
+		uint64_t carry = 0;
+		for (int i = 0; i < 8; i++) {
+			uint64_t sum = static_cast<uint64_t>(w[i]) + static_cast<uint64_t>(rhs.w[i]) + carry;
+			w[i] = static_cast<uint32_t>(sum & 0xFFFFFFFFULL);
+			carry = sum >> 32;
+		}
+		return carry == 0;
+	}
+
+	bool MulU64(uint64_t m) {
+		uint32_t lo = static_cast<uint32_t>(m & 0xFFFFFFFFULL);
+		uint32_t hi = static_cast<uint32_t>(m >> 32);
+		U256 out;
+		for (int i = 0; i < 8; i++) {
+			uint64_t p0 = static_cast<uint64_t>(w[i]) * lo;
+			uint64_t p1 = static_cast<uint64_t>(w[i]) * hi;
+			uint64_t c = p0 & 0xFFFFFFFFULL;
+			uint64_t sum0 = static_cast<uint64_t>(out.w[i]) + c;
+			out.w[i] = static_cast<uint32_t>(sum0 & 0xFFFFFFFFULL);
+			uint64_t carry = (sum0 >> 32) + (p0 >> 32) + (p1 & 0xFFFFFFFFULL);
+			uint64_t hi_carry = p1 >> 32;
+			for (int j = i + 1; j < 8 && (carry != 0 || hi_carry != 0); j++) {
+				uint64_t cur = static_cast<uint64_t>(out.w[j]) + carry;
+				out.w[j] = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+				carry = (cur >> 32) + hi_carry;
+				hi_carry = 0;
+			}
+			if (carry != 0 || hi_carry != 0) {
+				return false;
+			}
+		}
+		*this = out;
+		return true;
 	}
 
 	bool MulPow10(int exp) {
@@ -565,7 +607,7 @@ static unique_ptr<FunctionData> BindPgDecimalRound(ClientContext &, ScalarFuncti
 }
 
 static string FormatPGCompatTypeName(const LogicalType &t) {
-	if (t.id() == LogicalTypeId::DECIMAL) {
+	if (t.id() == LogicalTypeId::DECIMAL || t.id() == LogicalTypeId::HUGEINT || t.id() == LogicalTypeId::UHUGEINT) {
 		return "numeric";
 	}
 	return StringUtil::Lower(t.ToString());
@@ -582,6 +624,974 @@ static unique_ptr<Expression> BindPgCompatTypeOfExpression(FunctionBindExpressio
 		return nullptr;
 	}
 	return make_uniq<BoundConstantExpression>(Value(FormatPGCompatTypeName(return_type)));
+}
+
+struct S256 {
+	bool neg = false;
+	U256 mag {};
+
+	void Reset() {
+		neg = false;
+		mag = U256::Zero();
+	}
+
+	void AddSigned(bool rhs_neg, const U256 &rhs_mag) {
+		if (rhs_mag.IsZero()) {
+			return;
+		}
+		if (mag.IsZero()) {
+			neg = rhs_neg;
+			mag = rhs_mag;
+			return;
+		}
+		if (neg == rhs_neg) {
+			if (!mag.AddU256(rhs_mag)) {
+				throw OutOfRangeException("numeric field overflow");
+			}
+			return;
+		}
+		if (mag >= rhs_mag) {
+			mag -= rhs_mag;
+			if (mag.IsZero()) {
+				neg = false;
+			}
+		} else {
+			mag = rhs_mag - mag;
+			neg = rhs_neg;
+		}
+	}
+
+	void AddScaledValue(hugeint_t v, uint64_t count) {
+		if (count == 0) {
+			return;
+		}
+		U256 rhs_mag = U256::FromUHugeint(AbsHugeint(v));
+		if (rhs_mag.IsZero()) {
+			return;
+		}
+		if (!rhs_mag.MulU64(count)) {
+			throw OutOfRangeException("numeric field overflow");
+		}
+		AddSigned(v.upper < 0, rhs_mag);
+	}
+
+	void AddScaledValue(uhugeint_t v, uint64_t count) {
+		if (count == 0) {
+			return;
+		}
+		U256 rhs_mag = U256::FromUHugeint(v);
+		if (rhs_mag.IsZero()) {
+			return;
+		}
+		if (!rhs_mag.MulU64(count)) {
+			throw OutOfRangeException("numeric field overflow");
+		}
+		AddSigned(false, rhs_mag);
+	}
+
+	template <class T>
+	void AddScaledValue(const T &v, uint64_t count) {
+		if (count == 0 || v == 0) {
+			return;
+		}
+		bool rhs_neg = false;
+		U256 rhs_mag;
+		if (std::is_signed<T>::value) {
+			int64_t iv = static_cast<int64_t>(v);
+			rhs_neg = (iv < 0);
+			rhs_mag = U256::FromU64(iv >= 0 ? static_cast<uint64_t>(iv) : static_cast<uint64_t>(-(iv + 1)) + 1ULL);
+		} else {
+			rhs_neg = false;
+			rhs_mag = U256::FromU64(static_cast<uint64_t>(v));
+		}
+		if (!rhs_mag.MulU64(count)) {
+			throw OutOfRangeException("numeric field overflow");
+		}
+		AddSigned(rhs_neg, rhs_mag);
+	}
+
+	void Combine(const S256 &other) {
+		AddSigned(other.neg, other.mag);
+	}
+};
+
+struct PgExactSumState {
+	bool isset;
+	S256 acc;
+};
+
+struct PgExactSumBase {
+	static void Initialize(PgExactSumState &state) {
+		state.isset = false;
+		state.acc.Reset();
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		state.isset = true;
+		state.acc.AddScaledValue(input, 1ULL);
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		state.isset = true;
+		state.acc.AddScaledValue(input, static_cast<uint64_t>(count));
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (!source.isset) {
+			return;
+		}
+		if (!target.isset) {
+			target = source;
+			return;
+		}
+		target.acc.Combine(source.acc);
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+struct PgSumToBigintOp : public PgExactSumBase {
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (!state.isset) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		const U256 max_pos = U256::FromU64(static_cast<uint64_t>(NumericLimits<int64_t>::Maximum()));
+		const U256 max_neg_mag = U256::FromU64(static_cast<uint64_t>(NumericLimits<int64_t>::Maximum()) + 1ULL);
+		if (!state.acc.neg) {
+			if (state.acc.mag > max_pos) {
+				throw OutOfRangeException("bigint out of range");
+			}
+			target = static_cast<int64_t>(state.acc.mag.ToUHugeint().lower);
+		} else {
+			if (state.acc.mag > max_neg_mag) {
+				throw OutOfRangeException("bigint out of range");
+			}
+			uint64_t lo = state.acc.mag.ToUHugeint().lower;
+			if (lo == (static_cast<uint64_t>(NumericLimits<int64_t>::Maximum()) + 1ULL)) {
+				target = NumericLimits<int64_t>::Minimum();
+			} else {
+				target = -static_cast<int64_t>(lo);
+			}
+		}
+	}
+};
+
+struct PgSumToDecimalOp : public PgExactSumBase {
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (!state.isset) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		const U256 max_dec = MaxDecimalForWidth(38);
+		if (state.acc.mag > max_dec || !state.acc.mag.FitsUHugeint()) {
+			throw OutOfRangeException("numeric field overflow");
+		}
+		target = SignedFromUHugeint(state.acc.mag.ToUHugeint(), state.acc.neg);
+	}
+};
+
+template <class T>
+struct PgFloatSumState {
+	bool isset;
+	bool has_nonfinite;
+	T val;
+};
+
+struct PgFloatSumOp {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.isset = false;
+		state.has_nonfinite = false;
+		state.val = 0;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		if (!std::isfinite(input)) {
+			state.has_nonfinite = true;
+		}
+		if (!state.isset) {
+			state.isset = true;
+			state.val = input;
+		} else {
+			state.val += input;
+		}
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		if (!std::isfinite(input)) {
+			state.has_nonfinite = true;
+		}
+		INPUT_TYPE scaled = input * static_cast<INPUT_TYPE>(count);
+		if (!state.isset) {
+			state.isset = true;
+			state.val = scaled;
+		} else {
+			state.val += scaled;
+		}
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (!source.isset) {
+			return;
+		}
+		if (!target.isset) {
+			target = source;
+		} else {
+			target.has_nonfinite = target.has_nonfinite || source.has_nonfinite;
+			target.val += source.val;
+		}
+	}
+
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (!state.isset) {
+			finalize_data.ReturnNull();
+		} else {
+			if (!std::isfinite(state.val) && !state.has_nonfinite) {
+				throw OutOfRangeException("value out of range: overflow");
+			}
+			target = state.val;
+		}
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+struct PgIntervalSumState {
+	bool isset;
+	interval_t val;
+};
+
+struct PgIntervalSumOp {
+	static void Initialize(PgIntervalSumState &state) {
+		state.isset = false;
+		state.val.months = 0;
+		state.val.days = 0;
+		state.val.micros = 0;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		if (!state.isset) {
+			state.isset = true;
+			state.val = input;
+		} else {
+			state.val = AddOperator::Operation<interval_t, interval_t, interval_t>(state.val, input);
+		}
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		const auto count64 = Cast::Operation<idx_t, int64_t>(count);
+		interval_t scaled = MultiplyOperator::Operation<interval_t, int64_t, interval_t>(input, count64);
+		if (!state.isset) {
+			state.isset = true;
+			state.val = scaled;
+		} else {
+			state.val = AddOperator::Operation<interval_t, interval_t, interval_t>(state.val, scaled);
+		}
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (!source.isset) {
+			return;
+		}
+		if (!target.isset) {
+			target = source;
+		} else {
+			target.val = AddOperator::Operation<interval_t, interval_t, interval_t>(target.val, source.val);
+		}
+	}
+
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (!state.isset) {
+			finalize_data.ReturnNull();
+		} else {
+			target = state.val;
+		}
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+static unique_ptr<FunctionData> BindPgDecimalSum(ClientContext &, AggregateFunction &function,
+                                                 vector<unique_ptr<Expression>> &arguments) {
+	uint8_t w = 1, s = 0;
+	ExtractDecimalDims(arguments[0]->return_type, w, s);
+	auto dec_type = LogicalType::DECIMAL(38, s);
+	function = AggregateFunction::UnaryAggregate<PgExactSumState, hugeint_t, hugeint_t, PgSumToDecimalOp>(dec_type,
+	                                                                                                      dec_type);
+	function.name = "pg_sum";
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	return nullptr;
+}
+
+struct PgExactAvgState {
+	uint64_t count;
+	S256 acc;
+};
+
+struct PgExactAvgBindData : public FunctionData {
+	uint8_t out_w = 38;
+	uint8_t scale_diff = 16;
+
+	PgExactAvgBindData(uint8_t out_w_p, uint8_t scale_diff_p) : out_w(out_w_p), scale_diff(scale_diff_p) {
+	}
+
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<PgExactAvgBindData>(out_w, scale_diff);
+	}
+
+	bool Equals(const FunctionData &other) const override {
+		auto &o = other.Cast<PgExactAvgBindData>();
+		return out_w == o.out_w && scale_diff == o.scale_diff;
+	}
+};
+
+static void ComputePgAvgDims(int int_digits, int in_s, uint8_t &out_w, uint8_t &out_s) {
+	int desired_s = std::max(16, in_s);
+	int avail_s = std::max(0, 38 - int_digits);
+	out_s = static_cast<uint8_t>(std::min(desired_s, avail_s));
+	out_w = static_cast<uint8_t>(std::max(19, std::min(38, int_digits + static_cast<int>(out_s))));
+}
+
+struct PgExactAvgOp {
+	static void Initialize(PgExactAvgState &state) {
+		state.count = 0;
+		state.acc.Reset();
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		state.count += 1ULL;
+		state.acc.AddScaledValue(input, 1ULL);
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		uint64_t c = static_cast<uint64_t>(count);
+		state.count += c;
+		state.acc.AddScaledValue(input, c);
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (source.count == 0) {
+			return;
+		}
+		target.count += source.count;
+		target.acc.Combine(source.acc);
+	}
+
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (state.count == 0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		auto &bind_data = finalize_data.input.bind_data->Cast<PgExactAvgBindData>();
+		U256 den = U256::FromU64(state.count);
+		U256 q_int, r_int;
+		U256::DivMod(state.acc.mag, den, q_int, r_int);
+		if (bind_data.scale_diff > 0) {
+			if (!q_int.MulPow10(bind_data.scale_diff) || !r_int.MulPow10(bind_data.scale_diff)) {
+				throw OutOfRangeException("numeric field overflow");
+			}
+		}
+		U256 q_frac, r_frac;
+		U256::DivMod(r_int, den, q_frac, r_frac);
+		if (!r_frac.IsZero() && r_frac >= (den - r_frac)) {
+			q_frac += 1;
+		}
+		if (!q_int.AddU256(q_frac)) {
+			throw OutOfRangeException("numeric field overflow");
+		}
+		const U256 max_dec = MaxDecimalForWidth(bind_data.out_w);
+		if (q_int > max_dec || !q_int.FitsUHugeint()) {
+			throw OutOfRangeException("numeric field overflow");
+		}
+		target = SignedFromUHugeint(q_int.ToUHugeint(), state.acc.neg);
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+struct PgDoubleAvgState {
+	uint64_t count;
+	double val;
+	bool has_nonfinite;
+};
+
+struct PgDoubleAvgOp {
+	static void Initialize(PgDoubleAvgState &state) {
+		state.count = 0;
+		state.val = 0.0;
+		state.has_nonfinite = false;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		double x = static_cast<double>(input);
+		if (!std::isfinite(x)) {
+			state.has_nonfinite = true;
+		}
+		state.count += 1ULL;
+		state.val += x;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		double x = static_cast<double>(input);
+		if (!std::isfinite(x)) {
+			state.has_nonfinite = true;
+		}
+		state.count += static_cast<uint64_t>(count);
+		state.val += x * static_cast<double>(count);
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (source.count == 0) {
+			return;
+		}
+		target.count += source.count;
+		target.val += source.val;
+		target.has_nonfinite = target.has_nonfinite || source.has_nonfinite;
+	}
+
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (state.count == 0) {
+			finalize_data.ReturnNull();
+		} else {
+			double res = state.val / static_cast<double>(state.count);
+			if (!std::isfinite(res) && !state.has_nonfinite) {
+				throw OutOfRangeException("value out of range: overflow");
+			}
+			target = res;
+		}
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+struct PgIntervalAvgState {
+	int64_t count;
+	interval_t val;
+};
+
+struct PgIntervalAvgOp {
+	static void Initialize(PgIntervalAvgState &state) {
+		state.count = 0;
+		state.val.months = 0;
+		state.val.days = 0;
+		state.val.micros = 0;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		state.count += 1;
+		state.val = AddOperator::Operation<interval_t, interval_t, interval_t>(state.val, input);
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		const auto count64 = Cast::Operation<idx_t, int64_t>(count);
+		interval_t scaled = MultiplyOperator::Operation<interval_t, int64_t, interval_t>(input, count64);
+		state.count += count64;
+		state.val = AddOperator::Operation<interval_t, interval_t, interval_t>(state.val, scaled);
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (source.count == 0) {
+			return;
+		}
+		target.count += source.count;
+		target.val = AddOperator::Operation<interval_t, interval_t, interval_t>(target.val, source.val);
+	}
+
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (state.count == 0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		const auto &value = state.val;
+		const auto count = state.count;
+
+		target.months = value.months / count;
+		auto months_remainder = value.months % count;
+
+		target.days = value.days / count;
+		auto days_remainder = value.days % count;
+
+		target.micros = value.micros / count;
+		auto micros_remainder = value.micros % count;
+
+		months_remainder *= Interval::DAYS_PER_MONTH;
+		target.days += months_remainder / count;
+		days_remainder += months_remainder % count;
+
+		days_remainder *= Interval::MICROS_PER_DAY;
+		micros_remainder += days_remainder / count;
+		target.micros += micros_remainder;
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+template <int INT_DIGITS>
+static unique_ptr<FunctionData> BindPgIntAvg(ClientContext &, AggregateFunction &bound_fn,
+                                             vector<unique_ptr<Expression>> &) {
+	uint8_t out_w = 38;
+	uint8_t out_s = 16;
+	ComputePgAvgDims(INT_DIGITS, 0, out_w, out_s);
+	bound_fn.SetReturnType(LogicalType::DECIMAL(out_w, out_s));
+	return make_uniq<PgExactAvgBindData>(out_w, out_s);
+}
+
+template <class INPUT_TYPE, int INT_DIGITS>
+static AggregateFunction MakePgIntAvgAggregate(const LogicalType &arg_type) {
+	uint8_t out_w = 38;
+	uint8_t out_s = 16;
+	ComputePgAvgDims(INT_DIGITS, 0, out_w, out_s);
+	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
+	auto fn = AggregateFunction::UnaryAggregate<PgExactAvgState, INPUT_TYPE, hugeint_t, PgExactAvgOp>(arg_type, ret_type);
+	fn.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	fn.SetBindCallback(BindPgIntAvg<INT_DIGITS>);
+	return fn;
+}
+
+static unique_ptr<FunctionData> BindPgDecimalAvg(ClientContext &, AggregateFunction &function,
+                                                 vector<unique_ptr<Expression>> &arguments) {
+	uint8_t w = 1, s = 0;
+	ExtractDecimalDims(arguments[0]->return_type, w, s);
+	int int_digits = std::max(0, static_cast<int>(w) - static_cast<int>(s));
+	uint8_t out_w = 38, out_s = s;
+	ComputePgAvgDims(int_digits, s, out_w, out_s);
+	uint8_t scale_diff = static_cast<uint8_t>(std::max(0, static_cast<int>(out_s) - static_cast<int>(s)));
+	auto in_type = LogicalType::DECIMAL(38, s);
+	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
+	function = AggregateFunction::UnaryAggregate<PgExactAvgState, hugeint_t, hugeint_t, PgExactAvgOp>(in_type, ret_type);
+	function.name = "pg_avg";
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	return make_uniq<PgExactAvgBindData>(out_w, scale_diff);
+}
+
+struct PgStatsState {
+	uint64_t count;
+	long double mean;
+	long double m2;
+	bool has_nonfinite;
+};
+
+static inline long double StatsInputToLongDouble(hugeint_t v) {
+	uhugeint_t u = AbsHugeint(v);
+	long double mag =
+	    static_cast<long double>(u.upper) * 18446744073709551616.0L + static_cast<long double>(u.lower);
+	return v.upper < 0 ? -mag : mag;
+}
+
+static inline long double StatsInputToLongDouble(uhugeint_t v) {
+	return static_cast<long double>(v.upper) * 18446744073709551616.0L + static_cast<long double>(v.lower);
+}
+
+template <class T>
+static inline long double StatsInputToLongDouble(const T &v) {
+	return static_cast<long double>(v);
+}
+
+struct PgStatsBaseOp {
+	static void Initialize(PgStatsState &state) {
+		state.count = 0;
+		state.mean = 0.0L;
+		state.m2 = 0.0L;
+		state.has_nonfinite = false;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		long double x = StatsInputToLongDouble(input);
+		if (!std::isfinite(x)) {
+			state.has_nonfinite = true;
+		}
+		state.count += 1ULL;
+		long double delta = x - state.mean;
+		long double new_mean = state.mean + delta / static_cast<long double>(state.count);
+		long double delta2 = x - new_mean;
+		state.mean = new_mean;
+		state.m2 += delta * delta2;
+	}
+
+	static void CombineStates(const PgStatsState &source, PgStatsState &target) {
+		if (source.count == 0) {
+			return;
+		}
+		if (target.count == 0) {
+			target = source;
+			return;
+		}
+		uint64_t total = target.count + source.count;
+		long double tc = static_cast<long double>(target.count);
+		long double sc = static_cast<long double>(source.count);
+		long double tot = static_cast<long double>(total);
+		long double delta = source.mean - target.mean;
+		target.mean = target.mean + delta * (sc / tot);
+		target.m2 = source.m2 + target.m2 + delta * delta * (tc * sc / tot);
+		target.count = total;
+		target.has_nonfinite = target.has_nonfinite || source.has_nonfinite;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		PgStatsState batch;
+		batch.count = static_cast<uint64_t>(count);
+		batch.mean = StatsInputToLongDouble(input);
+		batch.m2 = 0.0L;
+		batch.has_nonfinite = !std::isfinite(batch.mean);
+		CombineStates(batch, state);
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		CombineStates(source, target);
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+struct PgStatsDecimalBindData : public FunctionData {
+	uint8_t out_w = 38;
+	uint8_t in_s = 0;
+	uint8_t out_s = 16;
+
+	PgStatsDecimalBindData(uint8_t out_w_p, uint8_t in_s_p, uint8_t out_s_p)
+	    : out_w(out_w_p), in_s(in_s_p), out_s(out_s_p) {
+	}
+
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<PgStatsDecimalBindData>(out_w, in_s, out_s);
+	}
+
+	bool Equals(const FunctionData &other) const override {
+		auto &o = other.Cast<PgStatsDecimalBindData>();
+		return out_w == o.out_w && in_s == o.in_s && out_s == o.out_s;
+	}
+};
+
+static void ComputePgStatsDims(int int_digits, int in_s, bool is_variance, uint8_t &out_w, uint8_t &out_s) {
+	int eff_int = is_variance ? std::min(38, 2 * int_digits + 1) : std::min(38, int_digits + 1);
+	int desired_s = std::max(16, in_s);
+	int avail_s = std::max(0, 38 - eff_int);
+	int kept_s = avail_s;
+	if (is_variance) {
+		int min_var_s = std::min(10, std::max(0, 38 - int_digits));
+		kept_s = std::max(avail_s, min_var_s);
+	}
+	out_s = static_cast<uint8_t>(std::min(desired_s, kept_s));
+	out_w = static_cast<uint8_t>(std::max(19, std::min(38, eff_int + static_cast<int>(out_s))));
+}
+
+static long double Pow10LD(int exp) {
+	if (exp == 0) {
+		return 1.0L;
+	}
+	long double base = 1.0L;
+	int abs_exp = exp < 0 ? -exp : exp;
+	for (int i = 0; i < abs_exp; i++) {
+		base *= 10.0L;
+	}
+	return exp > 0 ? base : (1.0L / base);
+}
+
+static hugeint_t LongDoubleToNonNegDecimalHugeint(long double val, uint8_t out_w) {
+	if (!std::isfinite(val)) {
+		throw OutOfRangeException("numeric field overflow");
+	}
+	if (val < 0.0L) {
+		val = 0.0L;
+	}
+	long double rounded = std::floor(val + 0.5L);
+	if (!std::isfinite(rounded) || rounded >= 1e39L) {
+		throw OutOfRangeException("numeric field overflow");
+	}
+	constexpr long double two64 = 18446744073709551616.0L;
+	long double q_hi = std::floor(rounded / two64);
+	long double rem = rounded - q_hi * two64;
+	if (rem < 0.0L) {
+		q_hi -= 1.0L;
+		rem += two64;
+	} else if (rem >= two64) {
+		q_hi += 1.0L;
+		rem -= two64;
+	}
+	if (q_hi < 0.0L || q_hi >= two64) {
+		throw OutOfRangeException("numeric field overflow");
+	}
+	uhugeint_t u(static_cast<uint64_t>(q_hi), static_cast<uint64_t>(rem));
+	if (U256::FromUHugeint(u) > MaxDecimalForWidth(out_w)) {
+		throw OutOfRangeException("numeric field overflow");
+	}
+	return SignedFromUHugeint(u, false);
+}
+
+template <bool IS_VARIANCE, bool IS_SAMPLE>
+struct PgDecimalStatsOp : public PgStatsBaseOp {
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (IS_SAMPLE) {
+			if (state.count <= 1) {
+				finalize_data.ReturnNull();
+				return;
+			}
+		} else {
+			if (state.count == 0) {
+				finalize_data.ReturnNull();
+				return;
+			}
+			if (state.count == 1) {
+				target = hugeint_t(0);
+				return;
+			}
+		}
+		auto &bind_data = finalize_data.input.bind_data->Cast<PgStatsDecimalBindData>();
+		long double denom = static_cast<long double>(IS_SAMPLE ? (state.count - 1ULL) : state.count);
+		long double m2 = state.m2 < 0.0L ? 0.0L : state.m2;
+		long double raw = m2 / denom;
+		long double res = IS_VARIANCE ? (raw * Pow10LD(static_cast<int>(bind_data.out_s) - 2 * static_cast<int>(bind_data.in_s)))
+		                              : (std::sqrt(raw) * Pow10LD(static_cast<int>(bind_data.out_s) - static_cast<int>(bind_data.in_s)));
+		target = LongDoubleToNonNegDecimalHugeint(res, bind_data.out_w);
+	}
+};
+
+template <bool IS_VARIANCE, bool IS_SAMPLE>
+struct PgDoubleStatsOp : public PgStatsBaseOp {
+	template <class RESULT_TYPE, class STATE>
+	static void Finalize(STATE &state, RESULT_TYPE &target, AggregateFinalizeData &finalize_data) {
+		if (IS_SAMPLE) {
+			if (state.count <= 1) {
+				finalize_data.ReturnNull();
+				return;
+			}
+		} else {
+			if (state.count == 0) {
+				finalize_data.ReturnNull();
+				return;
+			}
+			if (state.count == 1) {
+				if (state.has_nonfinite) {
+					target = std::numeric_limits<double>::quiet_NaN();
+				} else {
+					target = 0.0;
+				}
+				return;
+			}
+		}
+		long double denom = static_cast<long double>(IS_SAMPLE ? (state.count - 1ULL) : state.count);
+		long double m2 = state.m2 < 0.0L ? 0.0L : state.m2;
+		long double raw = m2 / denom;
+		double res = static_cast<double>(IS_VARIANCE ? raw : std::sqrt(raw));
+		if (std::isnan(res)) {
+			res = std::numeric_limits<double>::quiet_NaN();
+		} else if (!std::isfinite(res) && !state.has_nonfinite) {
+			throw OutOfRangeException("value out of range: overflow");
+		}
+		target = res;
+	}
+};
+
+template <int INT_DIGITS, bool IS_VARIANCE, bool IS_SAMPLE>
+static unique_ptr<FunctionData> BindPgIntStats(ClientContext &, AggregateFunction &bound_fn,
+                                               vector<unique_ptr<Expression>> &) {
+	uint8_t out_w = 38;
+	uint8_t out_s = 16;
+	ComputePgStatsDims(INT_DIGITS, 0, IS_VARIANCE, out_w, out_s);
+	bound_fn.SetReturnType(LogicalType::DECIMAL(out_w, out_s));
+	return make_uniq<PgStatsDecimalBindData>(out_w, 0, out_s);
+}
+
+template <class INPUT_TYPE, int INT_DIGITS, bool IS_VARIANCE, bool IS_SAMPLE>
+static AggregateFunction MakePgIntStatsAggregate(const LogicalType &arg_type) {
+	uint8_t out_w = 38;
+	uint8_t out_s = 16;
+	ComputePgStatsDims(INT_DIGITS, 0, IS_VARIANCE, out_w, out_s);
+	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
+	auto fn = AggregateFunction::UnaryAggregate<PgStatsState, INPUT_TYPE, hugeint_t,
+	                                            PgDecimalStatsOp<IS_VARIANCE, IS_SAMPLE>>(arg_type, ret_type);
+	fn.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	fn.SetBindCallback(BindPgIntStats<INT_DIGITS, IS_VARIANCE, IS_SAMPLE>);
+	return fn;
+}
+
+template <bool IS_VARIANCE, bool IS_SAMPLE>
+static unique_ptr<FunctionData> BindPgDecimalStats(ClientContext &, AggregateFunction &function,
+                                                   vector<unique_ptr<Expression>> &arguments) {
+	uint8_t w = 1, s = 0;
+	ExtractDecimalDims(arguments[0]->return_type, w, s);
+	int int_digits = std::max(0, static_cast<int>(w) - static_cast<int>(s));
+	uint8_t out_w = 38, out_s = s;
+	ComputePgStatsDims(int_digits, s, IS_VARIANCE, out_w, out_s);
+	auto in_type = LogicalType::DECIMAL(38, s);
+	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
+	string orig_name = function.name;
+	function = AggregateFunction::UnaryAggregate<PgStatsState, hugeint_t, hugeint_t,
+	                                             PgDecimalStatsOp<IS_VARIANCE, IS_SAMPLE>>(in_type, ret_type);
+	function.name = std::move(orig_name);
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	return make_uniq<PgStatsDecimalBindData>(out_w, s, out_s);
+}
+
+template <bool IS_VARIANCE, bool IS_SAMPLE>
+static AggregateFunctionSet BuildPgStatsAggregateSet(const string &name) {
+	AggregateFunctionSet set(name);
+	set.AddFunction(MakePgIntStatsAggregate<int8_t, 3, IS_VARIANCE, IS_SAMPLE>(LogicalType::TINYINT));
+	set.AddFunction(MakePgIntStatsAggregate<uint8_t, 3, IS_VARIANCE, IS_SAMPLE>(LogicalType::UTINYINT));
+	set.AddFunction(MakePgIntStatsAggregate<int16_t, 5, IS_VARIANCE, IS_SAMPLE>(LogicalType::SMALLINT));
+	set.AddFunction(MakePgIntStatsAggregate<uint16_t, 5, IS_VARIANCE, IS_SAMPLE>(LogicalType::USMALLINT));
+	set.AddFunction(MakePgIntStatsAggregate<int32_t, 10, IS_VARIANCE, IS_SAMPLE>(LogicalType::INTEGER));
+	set.AddFunction(MakePgIntStatsAggregate<uint32_t, 10, IS_VARIANCE, IS_SAMPLE>(LogicalType::UINTEGER));
+	set.AddFunction(MakePgIntStatsAggregate<int64_t, 19, IS_VARIANCE, IS_SAMPLE>(LogicalType::BIGINT));
+	set.AddFunction(MakePgIntStatsAggregate<uint64_t, 20, IS_VARIANCE, IS_SAMPLE>(LogicalType::UBIGINT));
+	set.AddFunction(MakePgIntStatsAggregate<hugeint_t, 38, IS_VARIANCE, IS_SAMPLE>(LogicalType::HUGEINT));
+	set.AddFunction(MakePgIntStatsAggregate<uhugeint_t, 38, IS_VARIANCE, IS_SAMPLE>(LogicalType::UHUGEINT));
+
+	AggregateFunction dec_fn({LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL, nullptr, nullptr, nullptr, nullptr,
+	                         nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr,
+	                         BindPgDecimalStats<IS_VARIANCE, IS_SAMPLE>);
+	dec_fn.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	set.AddFunction(std::move(dec_fn));
+
+	auto flt_fn = AggregateFunction::UnaryAggregate<PgStatsState, float, double, PgDoubleStatsOp<IS_VARIANCE, IS_SAMPLE>>(
+	    LogicalType::FLOAT, LogicalType::DOUBLE);
+	flt_fn.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	set.AddFunction(std::move(flt_fn));
+
+	auto dbl_fn =
+	    AggregateFunction::UnaryAggregate<PgStatsState, double, double, PgDoubleStatsOp<IS_VARIANCE, IS_SAMPLE>>(
+	        LogicalType::DOUBLE, LogicalType::DOUBLE);
+	dbl_fn.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	set.AddFunction(std::move(dbl_fn));
+
+	return set;
+}
+
+static void RegisterPgCompatAggregates(ExtensionLoader &loader) {
+	AggregateFunctionSet pg_sum("pg_sum");
+	auto add_sum = [&](AggregateFunction fn) {
+		fn.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+		pg_sum.AddFunction(std::move(fn));
+	};
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, int8_t, int64_t, PgSumToBigintOp>(LogicalType::TINYINT,
+	                                                                                             LogicalType::BIGINT));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, uint8_t, int64_t, PgSumToBigintOp>(LogicalType::UTINYINT,
+	                                                                                              LogicalType::BIGINT));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, int16_t, int64_t, PgSumToBigintOp>(
+	    LogicalType::SMALLINT, LogicalType::BIGINT));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, uint16_t, int64_t, PgSumToBigintOp>(
+	    LogicalType::USMALLINT, LogicalType::BIGINT));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, int32_t, int64_t, PgSumToBigintOp>(
+	    LogicalType::INTEGER, LogicalType::BIGINT));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, uint32_t, int64_t, PgSumToBigintOp>(
+	    LogicalType::UINTEGER, LogicalType::BIGINT));
+	auto dec38_0 = LogicalType::DECIMAL(38, 0);
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, int64_t, hugeint_t, PgSumToDecimalOp>(
+	    LogicalType::BIGINT, dec38_0));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, uint64_t, hugeint_t, PgSumToDecimalOp>(
+	    LogicalType::UBIGINT, dec38_0));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, hugeint_t, hugeint_t, PgSumToDecimalOp>(
+	    LogicalType::HUGEINT, dec38_0));
+	add_sum(AggregateFunction::UnaryAggregate<PgExactSumState, uhugeint_t, hugeint_t, PgSumToDecimalOp>(
+	    LogicalType::UHUGEINT, dec38_0));
+	add_sum(AggregateFunction({LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL, nullptr, nullptr, nullptr, nullptr,
+	                          nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindPgDecimalSum));
+	add_sum(AggregateFunction::UnaryAggregate<PgFloatSumState<float>, float, float, PgFloatSumOp>(
+	    LogicalType::FLOAT, LogicalType::FLOAT));
+	add_sum(AggregateFunction::UnaryAggregate<PgFloatSumState<double>, double, double, PgFloatSumOp>(
+	    LogicalType::DOUBLE, LogicalType::DOUBLE));
+	add_sum(AggregateFunction::UnaryAggregate<PgIntervalSumState, interval_t, interval_t, PgIntervalSumOp>(
+	    LogicalType::INTERVAL, LogicalType::INTERVAL));
+	loader.RegisterFunction(std::move(pg_sum));
+
+	AggregateFunctionSet pg_avg("pg_avg");
+	pg_avg.AddFunction(MakePgIntAvgAggregate<int8_t, 3>(LogicalType::TINYINT));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<uint8_t, 3>(LogicalType::UTINYINT));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<int16_t, 5>(LogicalType::SMALLINT));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<uint16_t, 5>(LogicalType::USMALLINT));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<int32_t, 10>(LogicalType::INTEGER));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<uint32_t, 10>(LogicalType::UINTEGER));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<int64_t, 19>(LogicalType::BIGINT));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<uint64_t, 20>(LogicalType::UBIGINT));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<hugeint_t, 38>(LogicalType::HUGEINT));
+	pg_avg.AddFunction(MakePgIntAvgAggregate<uhugeint_t, 38>(LogicalType::UHUGEINT));
+	AggregateFunction dec_avg({LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL, nullptr, nullptr, nullptr, nullptr,
+	                          nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindPgDecimalAvg);
+	dec_avg.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	pg_avg.AddFunction(std::move(dec_avg));
+	auto flt_avg = AggregateFunction::UnaryAggregate<PgDoubleAvgState, float, double, PgDoubleAvgOp>(
+	    LogicalType::FLOAT, LogicalType::DOUBLE);
+	flt_avg.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	pg_avg.AddFunction(std::move(flt_avg));
+	auto dbl_avg = AggregateFunction::UnaryAggregate<PgDoubleAvgState, double, double, PgDoubleAvgOp>(
+	    LogicalType::DOUBLE, LogicalType::DOUBLE);
+	dbl_avg.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	pg_avg.AddFunction(std::move(dbl_avg));
+	auto iv_avg = AggregateFunction::UnaryAggregate<PgIntervalAvgState, interval_t, interval_t, PgIntervalAvgOp>(
+	    LogicalType::INTERVAL, LogicalType::INTERVAL);
+	iv_avg.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	pg_avg.AddFunction(std::move(iv_avg));
+	loader.RegisterFunction(std::move(pg_avg));
+
+	loader.RegisterFunction(BuildPgStatsAggregateSet<false, true>("pg_stddev_samp"));
+	loader.RegisterFunction(BuildPgStatsAggregateSet<false, false>("pg_stddev_pop"));
+	loader.RegisterFunction(BuildPgStatsAggregateSet<true, true>("pg_var_samp"));
+	loader.RegisterFunction(BuildPgStatsAggregateSet<true, false>("pg_var_pop"));
 }
 
 static ScalarFunction MakeFallibleBinary(vector<LogicalType> args, LogicalType ret, scalar_function_t fn,
@@ -656,6 +1666,8 @@ void RegisterPgCompatMath(ExtensionLoader &loader) {
 	pg_compat_typeof.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	pg_compat_typeof.SetBindExpressionCallback(BindPgCompatTypeOfExpression);
 	loader.RegisterFunction(std::move(pg_compat_typeof));
+
+	RegisterPgCompatAggregates(loader);
 }
 
 } // namespace duckdb
