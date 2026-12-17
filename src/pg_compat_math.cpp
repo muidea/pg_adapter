@@ -423,7 +423,7 @@ static void ExtractDecimalDims(const LogicalType &type, uint8_t &width, uint8_t 
 template <class OUT_T>
 static void PgDecimalDivFunT(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
-	auto &bind_data = func_expr.bind_info->Cast<PgDecimalDivBindData>();
+	auto &bind_data = func_expr.BindInfo()->Cast<PgDecimalDivBindData>();
 	const int k = static_cast<int>(bind_data.out_s) + static_cast<int>(bind_data.s2) - static_cast<int>(bind_data.s1);
 	const U256 max_dec = MaxDecimalForWidth(bind_data.out_w);
 
@@ -456,11 +456,11 @@ static void PgDecimalDivFunT(DataChunk &args, ExpressionState &state, Vector &re
 	    });
 }
 
-static unique_ptr<FunctionData> BindPgDecimalDivide(ClientContext &, ScalarFunction &bound_function,
-                                                    vector<unique_ptr<Expression>> &arguments) {
+static void ResolvePgDecimalDivideTypes(ResolveScalarFunctionTypesInput &input) {
+	auto &bound_function = input.GetBoundFunction();
 	uint8_t w1 = 1, s1 = 0, w2 = 1, s2 = 0;
-	ExtractDecimalDims(arguments[0]->return_type, w1, s1);
-	ExtractDecimalDims(arguments[1]->return_type, w2, s2);
+	ExtractDecimalDims(input.GetArgumentType(0), w1, s1);
+	ExtractDecimalDims(input.GetArgumentType(1), w2, s2);
 
 	int base_int_digits = static_cast<int>(w1 - s1);
 	int worst_int_digits = base_int_digits + static_cast<int>(s2);
@@ -479,8 +479,8 @@ static unique_ptr<FunctionData> BindPgDecimalDivide(ClientContext &, ScalarFunct
 	}
 
 	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
-	bound_function.arguments[0] = LogicalType::DECIMAL(38, s1);
-	bound_function.arguments[1] = LogicalType::DECIMAL(38, s2);
+	bound_function.GetArguments()[0] = LogicalType::DECIMAL(38, s1);
+	bound_function.GetArguments()[1] = LogicalType::DECIMAL(38, s2);
 	bound_function.SetReturnType(ret_type);
 	switch (ret_type.InternalType()) {
 	case PhysicalType::INT16:
@@ -496,6 +496,14 @@ static unique_ptr<FunctionData> BindPgDecimalDivide(ClientContext &, ScalarFunct
 		bound_function.SetFunctionCallback(PgDecimalDivFunT<hugeint_t>);
 		break;
 	}
+}
+
+static unique_ptr<FunctionData> BindPgDecimalDivide(BindScalarFunctionInput &input) {
+	auto &bound_function = input.GetBoundFunction();
+	auto s1 = DecimalType::GetScale(bound_function.GetArguments()[0]);
+	auto s2 = DecimalType::GetScale(bound_function.GetArguments()[1]);
+	auto out_w = DecimalType::GetWidth(bound_function.GetReturnType());
+	auto out_s = DecimalType::GetScale(bound_function.GetReturnType());
 	return make_uniq<PgDecimalDivBindData>(out_w, s1, s2, out_s);
 }
 
@@ -556,7 +564,7 @@ struct PgDecimalRoundBindData : public FunctionData {
 template <class OUT_T>
 static void PgDecimalRoundFunT(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
-	auto &bind_data = func_expr.bind_info->Cast<PgDecimalRoundBindData>();
+	auto &bind_data = func_expr.BindInfo()->Cast<PgDecimalRoundBindData>();
 	uint8_t scale = bind_data.scale;
 	if (scale == 0) {
 		UnaryExecutor::Execute<hugeint_t, OUT_T>(args.data[0], result, args.size(),
@@ -580,14 +588,14 @@ static void PgDecimalRoundFunT(DataChunk &args, ExpressionState &state, Vector &
 	});
 }
 
-static unique_ptr<FunctionData> BindPgDecimalRound(ClientContext &, ScalarFunction &bound_function,
-                                                   vector<unique_ptr<Expression>> &arguments) {
+static void ResolvePgDecimalRoundTypes(ResolveScalarFunctionTypesInput &input) {
+	auto &bound_function = input.GetBoundFunction();
 	uint8_t width = 1, scale = 0;
-	ExtractDecimalDims(arguments[0]->return_type, width, scale);
+	ExtractDecimalDims(input.GetArgumentType(0), width, scale);
 	uint8_t out_w = scale == 0 ? std::max<uint8_t>(1, width)
 	                           : static_cast<uint8_t>(std::min(38, std::max(1, static_cast<int>(width - scale) + 1)));
 	auto ret_type = LogicalType::DECIMAL(out_w, 0);
-	bound_function.arguments[0] = LogicalType::DECIMAL(38, scale);
+	bound_function.GetArguments()[0] = LogicalType::DECIMAL(38, scale);
 	bound_function.SetReturnType(ret_type);
 	switch (ret_type.InternalType()) {
 	case PhysicalType::INT16:
@@ -603,6 +611,12 @@ static unique_ptr<FunctionData> BindPgDecimalRound(ClientContext &, ScalarFuncti
 		bound_function.SetFunctionCallback(PgDecimalRoundFunT<hugeint_t>);
 		break;
 	}
+}
+
+static unique_ptr<FunctionData> BindPgDecimalRound(BindScalarFunctionInput &input) {
+	auto &bound_function = input.GetBoundFunction();
+	auto out_w = DecimalType::GetWidth(bound_function.GetReturnType());
+	auto scale = DecimalType::GetScale(bound_function.GetArguments()[0]);
 	return make_uniq<PgDecimalRoundBindData>(out_w, scale);
 }
 
@@ -615,11 +629,11 @@ static string FormatPGCompatTypeName(const LogicalType &t) {
 
 static void PgCompatTypeOfFun(DataChunk &args, ExpressionState &, Vector &result) {
 	Value v(FormatPGCompatTypeName(args.data[0].GetType()));
-	result.Reference(v);
+	result.Reference(v, count_t(args.size()));
 }
 
 static unique_ptr<Expression> BindPgCompatTypeOfExpression(FunctionBindExpressionInput &input) {
-	auto &return_type = input.children[0]->return_type;
+	auto &return_type = input.children[0]->GetReturnType();
 	if (return_type.id() == LogicalTypeId::UNKNOWN || return_type.id() == LogicalTypeId::SQLNULL) {
 		return nullptr;
 	}
@@ -940,15 +954,18 @@ struct PgIntervalSumOp {
 	}
 };
 
-static unique_ptr<FunctionData> BindPgDecimalSum(ClientContext &, AggregateFunction &function,
-                                                 vector<unique_ptr<Expression>> &arguments) {
+static unique_ptr<FunctionData> BindPgDecimalSum(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &arguments = input.GetArguments();
 	uint8_t w = 1, s = 0;
-	ExtractDecimalDims(arguments[0]->return_type, w, s);
+	ExtractDecimalDims(arguments[0]->GetReturnType(), w, s);
 	auto dec_type = LogicalType::DECIMAL(38, s);
-	function = AggregateFunction::UnaryAggregate<PgExactSumState, hugeint_t, hugeint_t, PgSumToDecimalOp>(dec_type,
-	                                                                                                      dec_type);
-	function.name = "pg_sum";
-	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	auto impl =
+	    AggregateFunction::UnaryAggregate<PgExactSumState, hugeint_t, hugeint_t, PgSumToDecimalOp>(dec_type, dec_type);
+	impl.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	function.ReplaceImplementation(impl);
+	function.GetArguments()[0] = dec_type;
+	function.SetReturnType(dec_type);
 	return nullptr;
 }
 
@@ -1183,8 +1200,8 @@ struct PgIntervalAvgOp {
 };
 
 template <int INT_DIGITS>
-static unique_ptr<FunctionData> BindPgIntAvg(ClientContext &, AggregateFunction &bound_fn,
-                                             vector<unique_ptr<Expression>> &) {
+static unique_ptr<FunctionData> BindPgIntAvg(BindAggregateFunctionInput &input) {
+	auto &bound_fn = input.GetBoundFunction();
 	uint8_t out_w = 38;
 	uint8_t out_s = 16;
 	ComputePgAvgDims(INT_DIGITS, 0, out_w, out_s);
@@ -1204,19 +1221,23 @@ static AggregateFunction MakePgIntAvgAggregate(const LogicalType &arg_type) {
 	return fn;
 }
 
-static unique_ptr<FunctionData> BindPgDecimalAvg(ClientContext &, AggregateFunction &function,
-                                                 vector<unique_ptr<Expression>> &arguments) {
+static unique_ptr<FunctionData> BindPgDecimalAvg(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &arguments = input.GetArguments();
 	uint8_t w = 1, s = 0;
-	ExtractDecimalDims(arguments[0]->return_type, w, s);
+	ExtractDecimalDims(arguments[0]->GetReturnType(), w, s);
 	int int_digits = std::max(0, static_cast<int>(w) - static_cast<int>(s));
 	uint8_t out_w = 38, out_s = s;
 	ComputePgAvgDims(int_digits, s, out_w, out_s);
 	uint8_t scale_diff = static_cast<uint8_t>(std::max(0, static_cast<int>(out_s) - static_cast<int>(s)));
 	auto in_type = LogicalType::DECIMAL(38, s);
 	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
-	function = AggregateFunction::UnaryAggregate<PgExactAvgState, hugeint_t, hugeint_t, PgExactAvgOp>(in_type, ret_type);
-	function.name = "pg_avg";
-	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	auto impl =
+	    AggregateFunction::UnaryAggregate<PgExactAvgState, hugeint_t, hugeint_t, PgExactAvgOp>(in_type, ret_type);
+	impl.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	function.ReplaceImplementation(impl);
+	function.GetArguments()[0] = in_type;
+	function.SetReturnType(ret_type);
 	return make_uniq<PgExactAvgBindData>(out_w, scale_diff);
 }
 
@@ -1448,8 +1469,8 @@ struct PgDoubleStatsOp : public PgStatsBaseOp {
 };
 
 template <int INT_DIGITS, bool IS_VARIANCE, bool IS_SAMPLE>
-static unique_ptr<FunctionData> BindPgIntStats(ClientContext &, AggregateFunction &bound_fn,
-                                               vector<unique_ptr<Expression>> &) {
+static unique_ptr<FunctionData> BindPgIntStats(BindAggregateFunctionInput &input) {
+	auto &bound_fn = input.GetBoundFunction();
 	uint8_t out_w = 38;
 	uint8_t out_s = 16;
 	ComputePgStatsDims(INT_DIGITS, 0, IS_VARIANCE, out_w, out_s);
@@ -1471,26 +1492,28 @@ static AggregateFunction MakePgIntStatsAggregate(const LogicalType &arg_type) {
 }
 
 template <bool IS_VARIANCE, bool IS_SAMPLE>
-static unique_ptr<FunctionData> BindPgDecimalStats(ClientContext &, AggregateFunction &function,
-                                                   vector<unique_ptr<Expression>> &arguments) {
+static unique_ptr<FunctionData> BindPgDecimalStats(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &arguments = input.GetArguments();
 	uint8_t w = 1, s = 0;
-	ExtractDecimalDims(arguments[0]->return_type, w, s);
+	ExtractDecimalDims(arguments[0]->GetReturnType(), w, s);
 	int int_digits = std::max(0, static_cast<int>(w) - static_cast<int>(s));
 	uint8_t out_w = 38, out_s = s;
 	ComputePgStatsDims(int_digits, s, IS_VARIANCE, out_w, out_s);
 	auto in_type = LogicalType::DECIMAL(38, s);
 	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
-	string orig_name = function.name;
-	function = AggregateFunction::UnaryAggregate<PgStatsState, hugeint_t, hugeint_t,
-	                                             PgDecimalStatsOp<IS_VARIANCE, IS_SAMPLE>>(in_type, ret_type);
-	function.name = std::move(orig_name);
-	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	auto impl = AggregateFunction::UnaryAggregate<PgStatsState, hugeint_t, hugeint_t,
+	                                              PgDecimalStatsOp<IS_VARIANCE, IS_SAMPLE>>(in_type, ret_type);
+	impl.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	function.ReplaceImplementation(impl);
+	function.GetArguments()[0] = in_type;
+	function.SetReturnType(ret_type);
 	return make_uniq<PgStatsDecimalBindData>(out_w, s, out_s);
 }
 
 template <bool IS_VARIANCE, bool IS_SAMPLE>
 static AggregateFunctionSet BuildPgStatsAggregateSet(const string &name) {
-	AggregateFunctionSet set(name);
+	AggregateFunctionSet set {Identifier(name)};
 	set.AddFunction(MakePgIntStatsAggregate<int8_t, 3, IS_VARIANCE, IS_SAMPLE>(LogicalType::TINYINT));
 	set.AddFunction(MakePgIntStatsAggregate<uint8_t, 3, IS_VARIANCE, IS_SAMPLE>(LogicalType::UTINYINT));
 	set.AddFunction(MakePgIntStatsAggregate<int16_t, 5, IS_VARIANCE, IS_SAMPLE>(LogicalType::SMALLINT));
@@ -1630,25 +1653,30 @@ void RegisterPgCompatMath(ExtensionLoader &loader) {
 	    MakeFallibleBinary({LogicalType::FLOAT, LogicalType::FLOAT}, LogicalType::FLOAT, PgFloatDivFun<float>));
 	pg_div.AddFunction(
 	    MakeFallibleBinary({LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE, PgFloatDivFun<double>));
-	pg_div.AddFunction(MakeFallibleBinary({LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-	                                      nullptr, BindPgDecimalDivide));
+	auto dec_div = MakeFallibleBinary({LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
+	                                  nullptr, BindPgDecimalDivide);
+	dec_div.SetResolveTypesCallback(ResolvePgDecimalDivideTypes);
+	pg_div.AddFunction(std::move(dec_div));
 	pg_div.AddFunction(
 	    MakeFallibleBinary({LogicalType::INTERVAL, LogicalType::DOUBLE}, LogicalType::INTERVAL, PgIntervalDivFun));
 	loader.RegisterFunction(std::move(pg_div));
 
 	ScalarFunctionSet pg_round("pg_round");
 	auto add_round = [&](LogicalType t, scalar_function_t fn, bind_scalar_function_t bind = nullptr,
-	                     bool fallible = false) {
+	                     bool fallible = false, resolve_scalar_types_t resolve = nullptr) {
 		ScalarFunction fun({t}, t, std::move(fn), bind);
 		fun.SetStability(FunctionStability::CONSISTENT);
 		if (fallible) {
 			fun.SetFallible();
 		}
+		if (resolve) {
+			fun.SetResolveTypesCallback(resolve);
+		}
 		pg_round.AddFunction(std::move(fun));
 	};
 	add_round(LogicalType::DOUBLE, PgRoundDoubleFun);
 	add_round(LogicalType::FLOAT, PgRoundFloatFun);
-	add_round(LogicalTypeId::DECIMAL, nullptr, BindPgDecimalRound, true);
+	add_round(LogicalTypeId::DECIMAL, nullptr, BindPgDecimalRound, true, ResolvePgDecimalRoundTypes);
 	add_round(LogicalType::TINYINT, PgRoundIdentityFun<int8_t>);
 	add_round(LogicalType::SMALLINT, PgRoundIdentityFun<int16_t>);
 	add_round(LogicalType::INTEGER, PgRoundIdentityFun<int32_t>);

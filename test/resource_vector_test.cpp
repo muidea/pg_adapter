@@ -1,5 +1,6 @@
 #include "duckdb.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -15,8 +16,9 @@ static void Require(Connection &connection, const string &sql) {
 	if (result->HasError()) {
 		throw std::runtime_error(result->GetError());
 	}
-	if (result->RowCount() != 1 || result->GetValue(0, 0).IsNull() ||
-	    !result->GetValue(0, 0).GetValue<bool>()) {
+	auto chunk = result->Fetch();
+	if (!chunk || chunk->size() != 1 || result->Fetch() || chunk->GetValue(0, 0).IsNull() ||
+	    !chunk->GetValue(0, 0).GetValue<bool>()) {
 		throw std::runtime_error("向量回归断言失败: " + sql);
 	}
 }
@@ -38,11 +40,12 @@ int main() {
 		config.SetOptionByName("autoinstall_known_extensions", Value(false));
 		DuckDB database(nullptr, &config);
 		Connection connection(database);
-		connection.CreateVectorizedFunction("resource_set_config",
-		                                    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN},
-		                                    LogicalType::VARCHAR, setConfigScalarFun);
-		connection.CreateVectorizedFunction("resource_tablespace_location", {LogicalType::INTEGER},
-		                                    LogicalType::VARCHAR, pgTablespaceLocationScalarFun);
+		ExtensionLoader loader(*database.instance, "resource_test");
+		loader.RegisterFunction(ScalarFunction(
+		    "resource_set_config", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN},
+		    LogicalType::VARCHAR, setConfigScalarFun));
+		loader.RegisterFunction(ScalarFunction("resource_tablespace_location", {LogicalType::INTEGER},
+		                                       LogicalType::VARCHAR, pgTablespaceLocationScalarFun));
 		// 跨多个 chunk，结果离开函数后仍参与排序、聚合和字符串比较。
 		Require(connection,
 		        "SELECT count(*)=10000 AND bool_and(actual=expected) FROM ("

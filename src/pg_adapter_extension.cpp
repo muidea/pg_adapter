@@ -85,7 +85,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	auto octet_length_varchar =
 	    ScalarFunction("octet_length", {LogicalType::VARCHAR}, LogicalType::BIGINT, OctetLengthVarcharFun);
-	octet_length_varchar.stability = FunctionStability::CONSISTENT;
+	octet_length_varchar.SetStability(FunctionStability::CONSISTENT);
 	loader.AddFunctionOverload(std::move(octet_length_varchar));
 }
 
