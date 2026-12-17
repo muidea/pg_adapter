@@ -101,7 +101,7 @@ std::string PgAdapterExtension::Version() const {
 #ifdef EXT_VERSION_pg_adapter
 	return EXT_VERSION_pg_adapter;
 #else
-	return "v1.5.3";
+	return "v2.0.0";
 #endif
 }
 

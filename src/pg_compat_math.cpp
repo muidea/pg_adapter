@@ -21,6 +21,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -356,11 +357,20 @@ static bool TryMultiplyIntervalByDouble(interval_t left, double right, interval_
 	sec_remainder = PGTimestampRound(sec_remainder);
 
 	if (std::fabs(sec_remainder) >= Interval::SECS_PER_DAY) {
-		result.days += LossyNumericCast<int32_t>(sec_remainder / Interval::SECS_PER_DAY);
-		sec_remainder -= LossyNumericCast<int32_t>(sec_remainder / Interval::SECS_PER_DAY) * Interval::SECS_PER_DAY;
+		int64_t extra_days = LossyNumericCast<int64_t>(sec_remainder / Interval::SECS_PER_DAY);
+		int64_t next_days = static_cast<int64_t>(result.days) + extra_days;
+		if (next_days < NumericLimits<int32_t>::Minimum() || next_days > NumericLimits<int32_t>::Maximum()) {
+			return false;
+		}
+		result.days = static_cast<int32_t>(next_days);
+		sec_remainder -= static_cast<double>(extra_days) * Interval::SECS_PER_DAY;
 	}
 
-	result.days += day_remainder;
+	int64_t final_days = static_cast<int64_t>(result.days) + static_cast<int64_t>(day_remainder);
+	if (final_days < NumericLimits<int32_t>::Minimum() || final_days > NumericLimits<int32_t>::Maximum()) {
+		return false;
+	}
+	result.days = static_cast<int32_t>(final_days);
 	if (!TryCast::Operation<int64_t, double>(left.micros, d)) {
 		return false;
 	}
@@ -379,6 +389,9 @@ static void PgIntervalDivFun(DataChunk &args, ExpressionState &, Vector &result)
 		    }
 		    if (std::isnan(b)) {
 			    throw OutOfRangeException("cannot divide interval by NaN");
+		    }
+		    if (a.months == 0 && a.days == 0 && a.micros == 0) {
+			    return a;
 		    }
 		    interval_t out;
 		    if (!TryMultiplyIntervalByDouble(a, 1.0 / b, out)) {
@@ -409,7 +422,10 @@ struct PgDecimalDivBindData : public FunctionData {
 };
 
 static void ExtractDecimalDims(const LogicalType &type, uint8_t &width, uint8_t &scale) {
-	if (type.id() == LogicalTypeId::UNKNOWN || type.id() == LogicalTypeId::SQLNULL) {
+	if (type.id() == LogicalTypeId::UNKNOWN) {
+		throw ParameterNotResolvedException();
+	}
+	if (type.id() == LogicalTypeId::SQLNULL) {
 		width = 1;
 		scale = 0;
 		return;
@@ -963,7 +979,9 @@ static unique_ptr<FunctionData> BindPgDecimalSum(BindAggregateFunctionInput &inp
 	auto impl =
 	    AggregateFunction::UnaryAggregate<PgExactSumState, hugeint_t, hugeint_t, PgSumToDecimalOp>(dec_type, dec_type);
 	impl.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	auto orig_name = function.GetName();
 	function.ReplaceImplementation(impl);
+	function.SetName(std::move(orig_name));
 	function.GetArguments()[0] = dec_type;
 	function.SetReturnType(dec_type);
 	return nullptr;
@@ -1189,9 +1207,9 @@ struct PgIntervalAvgOp {
 		target.days += months_remainder / count;
 		days_remainder += months_remainder % count;
 
-		days_remainder *= Interval::MICROS_PER_DAY;
-		micros_remainder += days_remainder / count;
-		target.micros += micros_remainder;
+		const hugeint_t shifted =
+		    hugeint_t(days_remainder) * hugeint_t(Interval::MICROS_PER_DAY) + hugeint_t(micros_remainder);
+		target.micros += Hugeint::Cast<int64_t>(shifted / hugeint_t(count));
 	}
 
 	static bool IgnoreNull() {
@@ -1235,7 +1253,9 @@ static unique_ptr<FunctionData> BindPgDecimalAvg(BindAggregateFunctionInput &inp
 	auto impl =
 	    AggregateFunction::UnaryAggregate<PgExactAvgState, hugeint_t, hugeint_t, PgExactAvgOp>(in_type, ret_type);
 	impl.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	auto orig_name = function.GetName();
 	function.ReplaceImplementation(impl);
+	function.SetName(std::move(orig_name));
 	function.GetArguments()[0] = in_type;
 	function.SetReturnType(ret_type);
 	return make_uniq<PgExactAvgBindData>(out_w, scale_diff);
@@ -1243,10 +1263,25 @@ static unique_ptr<FunctionData> BindPgDecimalAvg(BindAggregateFunctionInput &inp
 
 struct PgStatsState {
 	uint64_t count;
-	long double mean;
-	long double m2;
+	alignas(8) uint8_t mean_bytes[sizeof(long double)];
+	alignas(8) uint8_t m2_bytes[sizeof(long double)];
+	uhugeint_t anchor;
+	bool has_anchor;
+	bool is_unsigned_anchor;
 	bool has_nonfinite;
 };
+
+static_assert(alignof(PgStatsState) <= 8, "DuckDB aggregate state must be <= 8-byte aligned");
+
+static inline long double LoadLongDouble(const uint8_t *bytes) {
+	long double out;
+	std::memcpy(&out, bytes, sizeof(long double));
+	return out;
+}
+
+static inline void StoreLongDouble(uint8_t *bytes, long double val) {
+	std::memcpy(bytes, &val, sizeof(long double));
+}
 
 static inline long double StatsInputToLongDouble(hugeint_t v) {
 	uhugeint_t u = AbsHugeint(v);
@@ -1264,26 +1299,80 @@ static inline long double StatsInputToLongDouble(const T &v) {
 	return static_cast<long double>(v);
 }
 
+static inline long double DiffUHugeintToLongDouble(uhugeint_t x, uhugeint_t anchor) {
+	if (x.upper == anchor.upper && x.lower == anchor.lower) {
+		return 0.0L;
+	}
+	bool x_ge = (x.upper > anchor.upper) || (x.upper == anchor.upper && x.lower >= anchor.lower);
+	uhugeint_t hi_v = x_ge ? x : anchor;
+	uhugeint_t lo_v = x_ge ? anchor : x;
+	uint64_t lo = hi_v.lower - lo_v.lower;
+	uint64_t borrow = hi_v.lower < lo_v.lower ? 1ULL : 0ULL;
+	uint64_t hi = hi_v.upper - lo_v.upper - borrow;
+	long double mag = StatsInputToLongDouble(uhugeint_t(hi, lo));
+	return x_ge ? mag : -mag;
+}
+
+static inline long double DiffHugeintToLongDouble(hugeint_t x, hugeint_t anchor) {
+	if (x.upper == anchor.upper && x.lower == anchor.lower) {
+		return 0.0L;
+	}
+	bool x_ge = (x.upper > anchor.upper) || (x.upper == anchor.upper && x.lower >= anchor.lower);
+	hugeint_t hi_v = x_ge ? x : anchor;
+	hugeint_t lo_v = x_ge ? anchor : x;
+	uint64_t lo = hi_v.lower - lo_v.lower;
+	uint64_t borrow = hi_v.lower < lo_v.lower ? 1ULL : 0ULL;
+	uint64_t hi = static_cast<uint64_t>(hi_v.upper) - static_cast<uint64_t>(lo_v.upper) - borrow;
+	long double mag = StatsInputToLongDouble(uhugeint_t(hi, lo));
+	return x_ge ? mag : -mag;
+}
+
 struct PgStatsBaseOp {
 	static void Initialize(PgStatsState &state) {
 		state.count = 0;
-		state.mean = 0.0L;
-		state.m2 = 0.0L;
+		StoreLongDouble(state.mean_bytes, 0.0L);
+		StoreLongDouble(state.m2_bytes, 0.0L);
+		state.anchor = uhugeint_t(0, 0);
+		state.has_anchor = false;
+		state.is_unsigned_anchor = false;
 		state.has_nonfinite = false;
+	}
+
+	template <class INPUT_TYPE>
+	static inline long double ValueInStateFrame(PgStatsState &state, const INPUT_TYPE &input) {
+		if constexpr (std::is_same_v<INPUT_TYPE, hugeint_t>) {
+			if (!state.has_anchor) {
+				state.anchor = uhugeint_t(static_cast<uint64_t>(input.upper), input.lower);
+				state.has_anchor = true;
+				state.is_unsigned_anchor = false;
+			}
+			hugeint_t a(static_cast<int64_t>(state.anchor.upper), state.anchor.lower);
+			return DiffHugeintToLongDouble(input, a);
+		} else if constexpr (std::is_same_v<INPUT_TYPE, uhugeint_t>) {
+			if (!state.has_anchor) {
+				state.anchor = input;
+				state.has_anchor = true;
+				state.is_unsigned_anchor = true;
+			}
+			return DiffUHugeintToLongDouble(input, state.anchor);
+		} else {
+			return StatsInputToLongDouble(input);
+		}
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
-		long double x = StatsInputToLongDouble(input);
+		long double x = ValueInStateFrame(state, input);
 		if (!std::isfinite(x)) {
 			state.has_nonfinite = true;
 		}
 		state.count += 1ULL;
-		long double delta = x - state.mean;
-		long double new_mean = state.mean + delta / static_cast<long double>(state.count);
+		long double mean = LoadLongDouble(state.mean_bytes);
+		long double delta = x - mean;
+		long double new_mean = mean + delta / static_cast<long double>(state.count);
 		long double delta2 = x - new_mean;
-		state.mean = new_mean;
-		state.m2 += delta * delta2;
+		StoreLongDouble(state.mean_bytes, new_mean);
+		StoreLongDouble(state.m2_bytes, LoadLongDouble(state.m2_bytes) + delta * delta2);
 	}
 
 	static void CombineStates(const PgStatsState &source, PgStatsState &target) {
@@ -1298,9 +1387,22 @@ struct PgStatsBaseOp {
 		long double tc = static_cast<long double>(target.count);
 		long double sc = static_cast<long double>(source.count);
 		long double tot = static_cast<long double>(total);
-		long double delta = source.mean - target.mean;
-		target.mean = target.mean + delta * (sc / tot);
-		target.m2 = source.m2 + target.m2 + delta * delta * (tc * sc / tot);
+		long double s_mean = LoadLongDouble(source.mean_bytes);
+		if (target.has_anchor && source.has_anchor &&
+		    (target.anchor.upper != source.anchor.upper || target.anchor.lower != source.anchor.lower)) {
+			if (target.is_unsigned_anchor) {
+				s_mean += DiffUHugeintToLongDouble(source.anchor, target.anchor);
+			} else {
+				hugeint_t sa(static_cast<int64_t>(source.anchor.upper), source.anchor.lower);
+				hugeint_t ta(static_cast<int64_t>(target.anchor.upper), target.anchor.lower);
+				s_mean += DiffHugeintToLongDouble(sa, ta);
+			}
+		}
+		long double t_mean = LoadLongDouble(target.mean_bytes);
+		long double delta = s_mean - t_mean;
+		StoreLongDouble(target.mean_bytes, t_mean + delta * (sc / tot));
+		StoreLongDouble(target.m2_bytes, LoadLongDouble(source.m2_bytes) + LoadLongDouble(target.m2_bytes) +
+		                                     delta * delta * (tc * sc / tot));
 		target.count = total;
 		target.has_nonfinite = target.has_nonfinite || source.has_nonfinite;
 	}
@@ -1311,10 +1413,12 @@ struct PgStatsBaseOp {
 			return;
 		}
 		PgStatsState batch;
+		Initialize(batch);
 		batch.count = static_cast<uint64_t>(count);
-		batch.mean = StatsInputToLongDouble(input);
-		batch.m2 = 0.0L;
-		batch.has_nonfinite = !std::isfinite(batch.mean);
+		long double x = ValueInStateFrame(batch, input);
+		batch.has_nonfinite = !std::isfinite(x);
+		StoreLongDouble(batch.mean_bytes, x);
+		StoreLongDouble(batch.m2_bytes, batch.has_nonfinite ? std::numeric_limits<long double>::quiet_NaN() : 0.0L);
 		CombineStates(batch, state);
 	}
 
@@ -1424,7 +1528,8 @@ struct PgDecimalStatsOp : public PgStatsBaseOp {
 		}
 		auto &bind_data = finalize_data.input.bind_data->Cast<PgStatsDecimalBindData>();
 		long double denom = static_cast<long double>(IS_SAMPLE ? (state.count - 1ULL) : state.count);
-		long double m2 = state.m2 < 0.0L ? 0.0L : state.m2;
+		long double raw_m2 = LoadLongDouble(state.m2_bytes);
+		long double m2 = raw_m2 < 0.0L ? 0.0L : raw_m2;
 		long double raw = m2 / denom;
 		long double res = IS_VARIANCE ? (raw * Pow10LD(static_cast<int>(bind_data.out_s) - 2 * static_cast<int>(bind_data.in_s)))
 		                              : (std::sqrt(raw) * Pow10LD(static_cast<int>(bind_data.out_s) - static_cast<int>(bind_data.in_s)));
@@ -1455,13 +1560,18 @@ struct PgDoubleStatsOp : public PgStatsBaseOp {
 				return;
 			}
 		}
+		if (state.has_nonfinite) {
+			target = std::numeric_limits<double>::quiet_NaN();
+			return;
+		}
 		long double denom = static_cast<long double>(IS_SAMPLE ? (state.count - 1ULL) : state.count);
-		long double m2 = state.m2 < 0.0L ? 0.0L : state.m2;
+		long double raw_m2 = LoadLongDouble(state.m2_bytes);
+		long double m2 = raw_m2 < 0.0L ? 0.0L : raw_m2;
 		long double raw = m2 / denom;
 		double res = static_cast<double>(IS_VARIANCE ? raw : std::sqrt(raw));
 		if (std::isnan(res)) {
 			res = std::numeric_limits<double>::quiet_NaN();
-		} else if (!std::isfinite(res) && !state.has_nonfinite) {
+		} else if (!std::isfinite(res)) {
 			throw OutOfRangeException("value out of range: overflow");
 		}
 		target = res;
@@ -1505,7 +1615,9 @@ static unique_ptr<FunctionData> BindPgDecimalStats(BindAggregateFunctionInput &i
 	auto impl = AggregateFunction::UnaryAggregate<PgStatsState, hugeint_t, hugeint_t,
 	                                              PgDecimalStatsOp<IS_VARIANCE, IS_SAMPLE>>(in_type, ret_type);
 	impl.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	auto orig_name = function.GetName();
 	function.ReplaceImplementation(impl);
+	function.SetName(std::move(orig_name));
 	function.GetArguments()[0] = in_type;
 	function.SetReturnType(ret_type);
 	return make_uniq<PgStatsDecimalBindData>(out_w, s, out_s);

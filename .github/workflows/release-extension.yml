@@ -97,7 +97,7 @@ jobs:
                   'use_vcpkg': 'false',
                   'vcpkg_commit': '',
                   'vcpkg_triplet': '',
-                  'extra_cmake_flags': '-DBUILD_SHELL=0 -DBUILD_UNITTESTS=0',
+                  'extra_cmake_flags': '-DBUILD_SHELL=0 -DBUILD_UNITTESTS=0 -DPG_ADAPTER_BUILD_RESOURCE_TESTS=ON',
                   'required_symbol': 'pg_adapter_duckdb_cpp_init',
                   'require_libodbc': 'false',
               },
@@ -217,6 +217,13 @@ jobs:
               assert slots[5] == 'v2.0.0', f'Footer duckdb_version {slots[5]!r} != v2.0.0'
               assert slots[6] == 'linux_amd64', f'Footer platform {slots[6]!r} != linux_amd64'
               assert slots[7] == '4', f'Footer format_version {slots[7]!r} != 4'
+
+              if ext_name == 'pg_adapter':
+                  resource_test = pathlib.Path('build/release/extension/pg_adapter/pg_adapter_resource_test')
+                  if not resource_test.is_file():
+                      resource_test = next(pathlib.Path('build/release').rglob('pg_adapter_resource_test'), None)
+                  assert resource_test is not None and resource_test.is_file(), 'Missing pg_adapter_resource_test binary'
+                  subprocess.run([str(resource_test)], check=True)
           except AssertionError as exc:
               print(f'::error::{exc}')
               raise
@@ -266,7 +273,10 @@ jobs:
           if [ "$REF_TYPE" != "tag" ]; then
             extra+=(--target "$COMMIT_SHA")
           fi
-          gh release delete "$REL_TAG" --yes >/dev/null 2>&1 || true
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            echo "::error::Immutable release tag ${REL_TAG} already exists"
+            exit 1
+          fi
           gh release create "$REL_TAG" \
             "$GZ_ASSET" \
             dist/SHA256SUMS.txt \

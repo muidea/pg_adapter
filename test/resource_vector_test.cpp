@@ -137,6 +137,90 @@ int main() {
 			// pg_compat_typeof: DECIMAL -> numeric, other types stay lower(typeof()).
 			Require(ext_conn, "SELECT pg_compat_typeof(1.5) = 'numeric' AND pg_compat_typeof(pg_div(1.0, 3)) = 'numeric'");
 			Require(ext_conn, "SELECT pg_compat_typeof('abc') = 'varchar' AND pg_compat_typeof(true) = 'boolean' AND pg_compat_typeof(1) = 'integer'");
+
+			// Aggregate compatibility: pg_sum, pg_avg, pg_stddev_*, pg_var_*.
+			Require(ext_conn,
+			        "SELECT pg_avg(x) = INTERVAL '0 microseconds' "
+			        "FROM (VALUES (INTERVAL '1 microsecond'), (INTERVAL '0 microseconds')) t(x)");
+			Require(ext_conn,
+			        "SELECT pg_avg(CASE WHEN i = 0 THEN INTERVAL '0 microseconds' ELSE INTERVAL '1 microsecond' END) = INTERVAL '0 microseconds' "
+			        "FROM range(1000) r(i)");
+			Require(ext_conn,
+			        "SELECT pg_div(INTERVAL '0 seconds', 1e-320) = INTERVAL '0 seconds'");
+			RequireErrorType(
+			    ext_conn,
+			    "SELECT pg_div(INTERVAL '1 month 2147483647 days', 1.000000001)",
+			    ExceptionType::OUT_OF_RANGE);
+			Require(ext_conn,
+			        "SELECT pg_sum(x)::VARCHAR = '10.50' AND pg_avg(x)::VARCHAR = '3.5000000000000000' "
+			        "FROM (VALUES (1.50::DECIMAL(10,2)), (3.50::DECIMAL(10,2)), (5.50::DECIMAL(10,2))) t(x)");
+			Require(ext_conn,
+			        "SELECT count(*) = 2 AND bool_and(v::VARCHAR = '1.0000000000000000') FROM ("
+			        "SELECT (i % 2)::INTEGER k, pg_stddev_samp(x) v FROM ("
+			        "VALUES (0, 1.00::DECIMAL(10,2)), (0, 3.00::DECIMAL(10,2)), (0, 2.00::DECIMAL(10,2)), "
+			        "(1, 10.00::DECIMAL(10,2)), (1, 12.00::DECIMAL(10,2)), (1, 11.00::DECIMAL(10,2))) t(i, x) "
+			        "GROUP BY k)");
+			Require(ext_conn,
+			        "SELECT count(*) = 2 AND bool_and(v::VARCHAR = '1.0000000000000000') FROM ("
+			        "SELECT i::BIGINT k, pg_stddev_samp(x) v FROM ("
+			        "VALUES (100::BIGINT, 1.0::DECIMAL(10,1)), (100::BIGINT, 3.0::DECIMAL(10,1)), (100::BIGINT, 2.0::DECIMAL(10,1)), "
+			        "(200::BIGINT, 5.0::DECIMAL(10,1)), (200::BIGINT, 7.0::DECIMAL(10,1)), (200::BIGINT, 6.0::DECIMAL(10,1))) t(i, x) "
+			        "GROUP BY k)");
+			Require(ext_conn,
+			        "SELECT isnan(pg_var_samp('NaN'::DOUBLE)) AND isnan(pg_stddev_pop('Infinity'::DOUBLE)) "
+			        "FROM range(5)");
+			Require(ext_conn,
+			        "SELECT pg_var_samp(x)::VARCHAR = '0.0000500000' "
+			        "FROM (VALUES (100000000000000000000.01::DECIMAL(25,2)), (100000000000000000000.02::DECIMAL(25,2))) t(x)");
+			{
+				auto exp = ext_conn.Query(
+				    "EXPLAIN SELECT pg_sum(x), pg_avg(x), pg_stddev_samp(x), pg_stddev_pop(x), pg_var_samp(x), pg_var_pop(x) "
+				    "FROM (VALUES (1.0::DECIMAL(10,1)), (2.0::DECIMAL(10,1))) t(x)");
+				if (exp->HasError()) {
+					throw std::runtime_error("EXPLAIN failed: " + exp->GetError());
+				}
+				string plan_text;
+				while (auto chunk = exp->Fetch()) {
+					for (idx_t row = 0; row < chunk->size(); row++) {
+						plan_text += chunk->GetValue(1, row).ToString();
+						plan_text += '\n';
+					}
+				}
+				for (const char *fn_name : {"pg_sum", "pg_avg", "pg_stddev_samp", "pg_stddev_pop", "pg_var_samp", "pg_var_pop"}) {
+					if (plan_text.find(fn_name) == string::npos) {
+						throw std::runtime_error(string("EXPLAIN missing aggregate name ") + fn_name + ": " + plan_text);
+					}
+				}
+			}
+			{
+				auto p1 = ext_conn.Prepare("SELECT pg_div(1.0, $1)::VARCHAR");
+				if (p1->HasError()) {
+					throw std::runtime_error("prepare pg_div(1.0, $1) failed: " + p1->GetError());
+				}
+				auto r1 = p1->Execute(Value::DECIMAL(5, 2, 1));
+				if (r1->HasError()) {
+					throw std::runtime_error("execute pg_div(1.0, 0.5) failed: " + r1->GetError());
+				}
+				auto c1 = r1->Fetch();
+				if (!c1 || c1->GetValue(0, 0).ToString() != "2.0000000000000000") {
+					throw std::runtime_error("unexpected pg_div(1.0, $1) result: " +
+					                         (c1 ? c1->GetValue(0, 0).ToString() : string("<null>")));
+				}
+
+				auto p2 = ext_conn.Prepare("SELECT pg_div($1, 1.0)::VARCHAR");
+				if (p2->HasError()) {
+					throw std::runtime_error("prepare pg_div($1, 1.0) failed: " + p2->GetError());
+				}
+				auto r2 = p2->Execute(Value::DECIMAL(100000, 7, 2));
+				if (r2->HasError()) {
+					throw std::runtime_error("execute pg_div(1000.00, 1.0) failed: " + r2->GetError());
+				}
+				auto c2 = r2->Fetch();
+				if (!c2 || c2->GetValue(0, 0).ToString() != "1000.0000000000000000") {
+					throw std::runtime_error("unexpected pg_div($1, 1.0) result: " +
+					                         (c2 ? c2->GetValue(0, 0).ToString() : string("<null>")));
+				}
+			}
 		}
 #endif
 		std::cout << "PASS: adapter 多 chunk、长 Unicode、常量、筛选、NULL、排序及聚合" << std::endl;
