@@ -19,6 +19,7 @@ namespace duckdb {
 extern void RegisterLocalExtensionContract(ExtensionLoader &loader);
 extern void RegisterLocalCatalogInspector(ExtensionLoader &loader);
 extern void RegisterPgCompatMath(ExtensionLoader &loader);
+extern void RegisterPgCompatTemporal(ExtensionLoader &loader);
 
 #ifdef PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL
 extern void RegisterMutationBindingProbe(ExtensionLoader &loader);
@@ -56,6 +57,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterLocalExtensionContract(loader);
 	RegisterLocalCatalogInspector(loader);
 	RegisterPgCompatMath(loader);
+	RegisterPgCompatTemporal(loader);
 #ifdef PG_ADAPTER_MUTATION_BINDING_EXPERIMENTAL
 	RegisterMutationBindingProbe(loader);
 #endif
