@@ -909,16 +909,17 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 		// Keep all columns in the descriptor; every actual scan, assignment and
 		// expression is validated by ExportPlan and by the source association.
 		bool is_new_relational = coordinated && (product == "sqlserver" || product == "oracle" || product == "odbc_catalog");
+		bool supports_omitted_opaque_insert = is_new_relational || (coordinated && product == "mysql");
 		auto opaque_columns = coordinated && (product == "postgres" || product == "mysql" || is_new_relational) && operation != "INSERT";
 		case_insensitive_set_t insert_inputs;
-		if (is_new_relational && operation == "INSERT") {
+		if (supports_omitted_opaque_insert && operation == "INSERT") {
 			for (auto &col_name : input_columns) {
 				insert_inputs.insert(col_name);
 			}
 		}
 		for (auto &column : table.GetColumns().Logical()) {
 			if (column.HasDefaultValue()) { Reject("default", TypeFamily(column.Type())); }
-			bool omitted_opaque = is_new_relational && operation == "INSERT" && insert_inputs.find(column.Name()) == insert_inputs.end();
+			bool omitted_opaque = supports_omitted_opaque_insert && operation == "INSERT" && insert_inputs.find(column.Name()) == insert_inputs.end();
 			if (!opaque_columns && !omitted_opaque && !SupportedType(column.Type())) {
 				Reject("type", TypeFamily(column.Type()));
 			}
