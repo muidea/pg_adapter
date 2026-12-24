@@ -221,6 +221,51 @@ int main() {
 					                         (c2 ? c2->GetValue(0, 0).ToString() : string("<null>")));
 				}
 			}
+
+			// pg_to_date / to_date: PG 17 canonical formats, loose boundaries, NULL, and errors.
+			Require(ext_conn, "SELECT pg_to_date('20240229', 'YYYYMMDD') = DATE '2024-02-29'");
+			Require(ext_conn, "SELECT to_date('20240229', 'yyyymmdd') = DATE '2024-02-29'");
+			Require(ext_conn, "SELECT to_date('2024-02-29', 'YYYY-MM-DD') = DATE '2024-02-29'");
+			Require(ext_conn, "SELECT to_date('2024/02/29', 'YYYY/MM/DD') = DATE '2024-02-29'");
+			Require(ext_conn, "SELECT typeof(to_date('20240229', 'YYYYMMDD')) = 'DATE'");
+			Require(ext_conn, "SELECT to_date('2026123', 'YYYYMMDD') = DATE '2026-12-03'");
+			Require(ext_conn, "SELECT to_date('20261230A', 'YYYYMMDD') = DATE '2026-12-30'");
+			Require(ext_conn, "SELECT to_date('2026/12/30', 'YYYY-MM-DD') = DATE '2026-12-30'");
+			Require(ext_conn, "SELECT to_date('2026-12-30A', 'YYYY-MM-DD') = DATE '2026-12-30'");
+			Require(ext_conn, "SELECT to_date('', 'YYYY-MM-DD') = DATE '0000-01-01'");
+			Require(ext_conn, "SELECT to_date(NULL, 'YYYYMMDD') IS NULL AND to_date('20240229', NULL) IS NULL");
+			RequireErrorType(ext_conn, "SELECT to_date('20260229', 'YYYYMMDD')", ExceptionType::OUT_OF_RANGE);
+			RequireErrorType(ext_conn, "SELECT to_date('2026-02-29', 'YYYY-MM-DD')", ExceptionType::OUT_OF_RANGE);
+			RequireErrorType(ext_conn, "SELECT to_date('2026-AB-30', 'YYYY-MM-DD')", ExceptionType::CONVERSION);
+			RequireErrorType(ext_conn, "SELECT to_date('2026-01-01', 'YYYY-Mon-DD')", ExceptionType::NOT_IMPLEMENTED);
+			RequireErrorType(ext_conn, "SELECT to_date('2026-12-29 24:00:00', 'YYYY-MM-DD HH24:MI:SS')", ExceptionType::OUT_OF_RANGE);
+
+			// pg_to_timestamp / to_timestamp: 2-arg text parser preserves 1-arg to_timestamp(0).
+			// Normalize session TimeZone to UTC when ICU is loaded so assertions are host-TZ independent.
+			auto tz_res = ext_conn.Query("SET TimeZone = 'UTC'");
+			const bool has_icu_tz = !tz_res->HasError();
+			Require(ext_conn, "SELECT typeof(to_timestamp(0)) = 'TIMESTAMP WITH TIME ZONE'");
+			Require(ext_conn, "SELECT to_timestamp(0) = TIMESTAMPTZ '1970-01-01 00:00:00+00'");
+			Require(ext_conn, "SELECT typeof(CAST('2026-12-29 20:00:00' AS TIMESTAMP)) = 'TIMESTAMP'");
+			Require(ext_conn, "SELECT typeof(to_timestamp('20261229200000', 'YYYYMMDDHH24MISS')) = 'TIMESTAMP WITH TIME ZONE'");
+			Require(ext_conn, "SELECT pg_to_timestamp('20261229200000', 'yyyymmddhh24miss') = TIMESTAMPTZ '2026-12-29 20:00:00+00'");
+			Require(ext_conn, "SELECT to_timestamp('2026-12-29 20:00:00', 'YYYY-MM-DD HH24:MI:SS') = TIMESTAMPTZ '2026-12-29 20:00:00+00'");
+			if (has_icu_tz) {
+				auto sh_res = ext_conn.Query("SET TimeZone = 'Asia/Shanghai'");
+				if (sh_res->HasError()) {
+					throw std::runtime_error("SET TimeZone = 'Asia/Shanghai' failed: " + sh_res->GetError());
+				}
+				Require(ext_conn, "SELECT to_timestamp('2026-12-29 20:00:00', 'YYYY-MM-DD HH24:MI:SS') = TIMESTAMPTZ '2026-12-29 12:00:00+00'");
+				auto utc_res = ext_conn.Query("SET TimeZone = 'UTC'");
+				if (utc_res->HasError()) {
+					throw std::runtime_error("SET TimeZone = 'UTC' failed: " + utc_res->GetError());
+				}
+			}
+			Require(ext_conn, "SELECT to_timestamp(NULL, 'YYYYMMDDHH24MISS') IS NULL AND to_timestamp('20261229200000', NULL) IS NULL");
+			RequireErrorType(ext_conn, "SELECT to_timestamp('20261229240000', 'YYYYMMDDHH24MISS')", ExceptionType::OUT_OF_RANGE);
+			RequireErrorType(ext_conn, "SELECT to_timestamp('20261229235960', 'YYYYMMDDHH24MISS')", ExceptionType::OUT_OF_RANGE);
+			RequireErrorType(ext_conn, "SELECT to_timestamp('2026-12-30 24:00:00', 'YYYY-MM-DD HH24:MI:SS')", ExceptionType::OUT_OF_RANGE);
+			RequireErrorType(ext_conn, "SELECT to_timestamp('2026-AB-30 12:00:00', 'YYYY-MM-DD HH24:MI:SS')", ExceptionType::CONVERSION);
 		}
 #endif
 		std::cout << "PASS: adapter 多 chunk、长 Unicode、常量、筛选、NULL、排序及聚合" << std::endl;

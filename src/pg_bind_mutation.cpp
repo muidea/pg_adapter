@@ -768,13 +768,22 @@ static unique_ptr<FunctionData> BindFacts(ClientContext &context, TableFunctionB
 			                     constraint->type != ConstraintType::UNIQUE) && !source_enforced_mysql)) { Reject(); }
 		}
 		// Untouched types do not participate in UPDATE/DELETE expression
-		// conversion. Keep all columns in the descriptor; every actual scan,
-		// assignment and expression is validated by ExportPlan and by the
-		// source association. INSERT still accounts for every omitted column.
-		auto opaque_columns = coordinated && (product == "postgres" || product == "mysql") && operation != "INSERT";
+		// conversion, nor in new-relational/MySQL INSERTs when omitted from target columns.
+		// Keep all columns in the descriptor; every actual scan, assignment and
+		// expression is validated by ExportPlan and by the source association.
+		bool is_new_relational = coordinated && (product == "sqlserver" || product == "oracle" || product == "odbc_catalog");
+		bool supports_omitted_opaque_insert = is_new_relational || (coordinated && product == "mysql");
+		auto opaque_columns = coordinated && (product == "postgres" || product == "mysql" || is_new_relational) && operation != "INSERT";
+		identifier_set_t insert_inputs;
+		if (supports_omitted_opaque_insert && operation == "INSERT") {
+			for (auto &col_name : input_columns) {
+				insert_inputs.insert(col_name);
+			}
+		}
 		for (auto &column : table.GetColumns().Logical()) {
 			if (column.HasDefaultValue()) { Reject("default", TypeFamily(column.Type())); }
-			if (!opaque_columns && !SupportedType(column.Type())) { Reject("type", TypeFamily(column.Type())); }
+			bool omitted_opaque = supports_omitted_opaque_insert && operation == "INSERT" && insert_inputs.find(column.Name()) == insert_inputs.end();
+			if (!opaque_columns && !omitted_opaque && !SupportedType(column.Type())) { Reject("type", TypeFamily(column.Type())); }
 		}
 		if (coordinated && product == "mysql") {
 			if (operation == "INSERT") {
