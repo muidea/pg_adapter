@@ -52,6 +52,36 @@ struct U256 {
 		return out;
 	}
 
+	static U256 MulUHugeint(uhugeint_t a, uhugeint_t b) {
+		uint32_t al[4] = {
+		    static_cast<uint32_t>(a.lower & 0xFFFFFFFFULL),
+		    static_cast<uint32_t>(a.lower >> 32),
+		    static_cast<uint32_t>(a.upper & 0xFFFFFFFFULL),
+		    static_cast<uint32_t>(a.upper >> 32),
+		};
+		uint32_t bl[4] = {
+		    static_cast<uint32_t>(b.lower & 0xFFFFFFFFULL),
+		    static_cast<uint32_t>(b.lower >> 32),
+		    static_cast<uint32_t>(b.upper & 0xFFFFFFFFULL),
+		    static_cast<uint32_t>(b.upper >> 32),
+		};
+		U256 out;
+		for (int i = 0; i < 4; i++) {
+			uint64_t carry = 0;
+			for (int j = 0; j < 4; j++) {
+				uint64_t sum = static_cast<uint64_t>(out.w[i + j]) + static_cast<uint64_t>(al[i]) * bl[j] + carry;
+				out.w[i + j] = static_cast<uint32_t>(sum & 0xFFFFFFFFULL);
+				carry = sum >> 32;
+			}
+			for (int k = i + 4; k < 8 && carry != 0; k++) {
+				uint64_t sum = static_cast<uint64_t>(out.w[k]) + carry;
+				out.w[k] = static_cast<uint32_t>(sum & 0xFFFFFFFFULL);
+				carry = sum >> 32;
+			}
+		}
+		return out;
+	}
+
 	bool IsZero() const {
 		for (uint32_t limb : w) {
 			if (limb != 0) {
@@ -521,6 +551,184 @@ static unique_ptr<FunctionData> BindPgDecimalDivide(BindScalarFunctionInput &inp
 	auto out_w = DecimalType::GetWidth(bound_function.GetReturnType());
 	auto out_s = DecimalType::GetScale(bound_function.GetReturnType());
 	return make_uniq<PgDecimalDivBindData>(out_w, s1, s2, out_s);
+}
+
+template <class T>
+static void PgIntMulFun(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<T, T, T>(args.data[0], args.data[1], result, args.size(), [](T a, T b) -> T {
+		T out;
+		if (!TryMultiplyOperator::Operation<T, T, T>(a, b, out)) {
+			throw OutOfRangeException("integer out of range");
+		}
+		return out;
+	});
+}
+
+template <class T>
+static void PgFloatMulFun(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<T, T, T>(args.data[0], args.data[1], result, args.size(), [](T a, T b) -> T {
+		T res = a * b;
+		if (std::isfinite(a) && std::isfinite(b) && !std::isfinite(res)) {
+			throw OutOfRangeException("value out of range: overflow");
+		}
+		return res;
+	});
+}
+
+static interval_t MultiplyIntervalByInt64Checked(interval_t iv, int64_t factor) {
+	interval_t out;
+	int64_t months64 = 0;
+	int64_t days64 = 0;
+	if (!TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(static_cast<int64_t>(iv.months), factor, months64) ||
+	    months64 < NumericLimits<int32_t>::Minimum() || months64 > NumericLimits<int32_t>::Maximum()) {
+		throw OutOfRangeException("Overflow in INTERVAL multiplication");
+	}
+	if (!TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(static_cast<int64_t>(iv.days), factor, days64) ||
+	    days64 < NumericLimits<int32_t>::Minimum() || days64 > NumericLimits<int32_t>::Maximum()) {
+		throw OutOfRangeException("Overflow in INTERVAL multiplication");
+	}
+	if (!TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(iv.micros, factor, out.micros)) {
+		throw OutOfRangeException("Overflow in INTERVAL multiplication");
+	}
+	out.months = static_cast<int32_t>(months64);
+	out.days = static_cast<int32_t>(days64);
+	return out;
+}
+
+static void PgIntervalIntMulFun(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<interval_t, int64_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(),
+	    [](interval_t iv, int64_t factor) -> interval_t { return MultiplyIntervalByInt64Checked(iv, factor); });
+}
+
+static void PgIntIntervalMulFun(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<int64_t, interval_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(),
+	    [](int64_t factor, interval_t iv) -> interval_t { return MultiplyIntervalByInt64Checked(iv, factor); });
+}
+
+static void PgIntervalDoubleMulFun(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<interval_t, double, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](interval_t iv, double factor) -> interval_t {
+		    if (std::isnan(factor)) {
+			    throw OutOfRangeException("cannot multiply interval by NaN");
+		    }
+		    interval_t out;
+		    if (!TryMultiplyIntervalByDouble(iv, factor, out)) {
+			    throw OutOfRangeException("Overflow in INTERVAL multiplication");
+		    }
+		    return out;
+	    });
+}
+
+static void PgDoubleIntervalMulFun(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<double, interval_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](double factor, interval_t iv) -> interval_t {
+		    if (std::isnan(factor)) {
+			    throw OutOfRangeException("cannot multiply interval by NaN");
+		    }
+		    interval_t out;
+		    if (!TryMultiplyIntervalByDouble(iv, factor, out)) {
+			    throw OutOfRangeException("Overflow in INTERVAL multiplication");
+		    }
+		    return out;
+	    });
+}
+
+struct PgDecimalMulBindData : public FunctionData {
+	uint8_t out_w = 38;
+	uint8_t shift_down = 0;
+
+	PgDecimalMulBindData(uint8_t out_w_p, uint8_t shift_down_p) : out_w(out_w_p), shift_down(shift_down_p) {
+	}
+
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<PgDecimalMulBindData>(out_w, shift_down);
+	}
+
+	bool Equals(const FunctionData &other) const override {
+		auto &o = other.Cast<PgDecimalMulBindData>();
+		return out_w == o.out_w && shift_down == o.shift_down;
+	}
+};
+
+template <class OUT_T>
+static void PgDecimalMulFunT(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
+	auto &bind_data = func_expr.BindInfo()->Cast<PgDecimalMulBindData>();
+	const U256 max_dec = MaxDecimalForWidth(bind_data.out_w);
+	const bool do_shift = bind_data.shift_down > 0;
+	const U256 den = do_shift ? U256::Pow10(bind_data.shift_down) : U256::Zero();
+
+	BinaryExecutor::Execute<hugeint_t, hugeint_t, OUT_T>(
+	    args.data[0], args.data[1], result, args.size(), [&](hugeint_t a, hugeint_t b) -> OUT_T {
+		    bool neg = (a.upper < 0) != (b.upper < 0);
+		    U256 prod = U256::MulUHugeint(AbsHugeint(a), AbsHugeint(b));
+		    if (do_shift) {
+			    U256 quot, rem;
+			    U256::DivMod(prod, den, quot, rem);
+			    if (!rem.IsZero() && rem >= (den - rem)) {
+				    quot += 1;
+			    }
+			    prod = quot;
+		    }
+		    if (prod > max_dec || !prod.FitsUHugeint()) {
+			    throw OutOfRangeException("numeric field overflow");
+		    }
+		    return CastHugeintToDecimalPhysical<OUT_T>(SignedFromUHugeint(prod.ToUHugeint(), neg));
+	    });
+}
+
+static void ResolvePgDecimalMultiplyTypes(ResolveScalarFunctionTypesInput &input) {
+	auto &bound_function = input.GetBoundFunction();
+	uint8_t w1 = 1, s1 = 0, w2 = 1, s2 = 0;
+	ExtractDecimalDims(input.GetArgumentType(0), w1, s1);
+	ExtractDecimalDims(input.GetArgumentType(1), w2, s2);
+
+	int exact_w = static_cast<int>(w1) + static_cast<int>(w2);
+	int exact_s = static_cast<int>(s1) + static_cast<int>(s2);
+	uint8_t out_w = 38;
+	uint8_t out_s = 0;
+	if (exact_w <= 38) {
+		out_w = static_cast<uint8_t>(std::max(1, exact_w));
+		out_s = static_cast<uint8_t>(exact_s);
+	} else {
+		out_w = 38;
+		int int_digits = std::max(0, static_cast<int>(w1) - static_cast<int>(s1)) +
+		                 std::max(0, static_cast<int>(w2) - static_cast<int>(s2));
+		int avail_s = std::max(0, 38 - int_digits);
+		int desired_s = std::min(exact_s, std::max(16, std::min(20, static_cast<int>(std::max(s1, s2)))));
+		out_s = static_cast<uint8_t>(std::min(exact_s, std::max(avail_s, desired_s)));
+	}
+
+	auto ret_type = LogicalType::DECIMAL(out_w, out_s);
+	bound_function.GetArguments()[0] = LogicalType::DECIMAL(38, s1);
+	bound_function.GetArguments()[1] = LogicalType::DECIMAL(38, s2);
+	bound_function.SetReturnType(ret_type);
+	switch (ret_type.InternalType()) {
+	case PhysicalType::INT16:
+		bound_function.SetFunctionCallback(PgDecimalMulFunT<int16_t>);
+		break;
+	case PhysicalType::INT32:
+		bound_function.SetFunctionCallback(PgDecimalMulFunT<int32_t>);
+		break;
+	case PhysicalType::INT64:
+		bound_function.SetFunctionCallback(PgDecimalMulFunT<int64_t>);
+		break;
+	default:
+		bound_function.SetFunctionCallback(PgDecimalMulFunT<hugeint_t>);
+		break;
+	}
+}
+
+static unique_ptr<FunctionData> BindPgDecimalMultiply(BindScalarFunctionInput &input) {
+	auto &bound_function = input.GetBoundFunction();
+	auto s1 = DecimalType::GetScale(bound_function.GetArguments()[0]);
+	auto s2 = DecimalType::GetScale(bound_function.GetArguments()[1]);
+	auto out_w = DecimalType::GetWidth(bound_function.GetReturnType());
+	auto out_s = DecimalType::GetScale(bound_function.GetReturnType());
+	uint8_t shift_down = static_cast<uint8_t>((static_cast<int>(s1) + static_cast<int>(s2)) - static_cast<int>(out_s));
+	return make_uniq<PgDecimalMulBindData>(out_w, shift_down);
 }
 
 static double RoundDoubleHalfToEven(double x) {
@@ -1772,6 +1980,45 @@ void RegisterPgCompatMath(ExtensionLoader &loader) {
 	pg_div.AddFunction(
 	    MakeFallibleBinary({LogicalType::INTERVAL, LogicalType::DOUBLE}, LogicalType::INTERVAL, PgIntervalDivFun));
 	loader.RegisterFunction(std::move(pg_div));
+
+	ScalarFunctionSet pg_mul("pg_mul");
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::TINYINT, LogicalType::TINYINT}, LogicalType::TINYINT, PgIntMulFun<int8_t>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::SMALLINT, LogicalType::SMALLINT}, LogicalType::SMALLINT, PgIntMulFun<int16_t>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::INTEGER, PgIntMulFun<int32_t>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT, PgIntMulFun<int64_t>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::HUGEINT, LogicalType::HUGEINT}, LogicalType::HUGEINT, PgIntMulFun<hugeint_t>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::UTINYINT, LogicalType::UTINYINT}, LogicalType::UTINYINT, PgIntMulFun<uint8_t>));
+	pg_mul.AddFunction(MakeFallibleBinary({LogicalType::USMALLINT, LogicalType::USMALLINT}, LogicalType::USMALLINT,
+	                                      PgIntMulFun<uint16_t>));
+	pg_mul.AddFunction(MakeFallibleBinary({LogicalType::UINTEGER, LogicalType::UINTEGER}, LogicalType::UINTEGER,
+	                                      PgIntMulFun<uint32_t>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::UBIGINT, LogicalType::UBIGINT}, LogicalType::UBIGINT, PgIntMulFun<uint64_t>));
+	pg_mul.AddFunction(MakeFallibleBinary({LogicalType::UHUGEINT, LogicalType::UHUGEINT}, LogicalType::UHUGEINT,
+	                                      PgIntMulFun<uhugeint_t>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::FLOAT, LogicalType::FLOAT}, LogicalType::FLOAT, PgFloatMulFun<float>));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE, PgFloatMulFun<double>));
+	auto dec_mul = MakeFallibleBinary({LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
+	                                  nullptr, BindPgDecimalMultiply);
+	dec_mul.SetResolveTypesCallback(ResolvePgDecimalMultiplyTypes);
+	pg_mul.AddFunction(std::move(dec_mul));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::INTERVAL, LogicalType::BIGINT}, LogicalType::INTERVAL, PgIntervalIntMulFun));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::BIGINT, LogicalType::INTERVAL}, LogicalType::INTERVAL, PgIntIntervalMulFun));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::INTERVAL, LogicalType::DOUBLE}, LogicalType::INTERVAL, PgIntervalDoubleMulFun));
+	pg_mul.AddFunction(
+	    MakeFallibleBinary({LogicalType::DOUBLE, LogicalType::INTERVAL}, LogicalType::INTERVAL, PgDoubleIntervalMulFun));
+	loader.RegisterFunction(std::move(pg_mul));
 
 	ScalarFunctionSet pg_round("pg_round");
 	auto add_round = [&](LogicalType t, scalar_function_t fn, bind_scalar_function_t bind = nullptr,

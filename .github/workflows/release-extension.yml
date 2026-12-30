@@ -267,6 +267,11 @@ jobs:
                       resource_test = next(pathlib.Path('build/release').rglob('pg_adapter_resource_test'), None)
                   assert resource_test is not None and resource_test.is_file(), 'Missing pg_adapter_resource_test binary'
                   subprocess.run([str(resource_test)], check=True)
+                  math_test = pathlib.Path('build/release/extension/pg_adapter/pg_adapter_math_test')
+                  if not math_test.is_file():
+                      math_test = next(pathlib.Path('build/release').rglob('pg_adapter_math_test'), None)
+                  assert math_test is not None and math_test.is_file(), 'Missing pg_adapter_math_test binary'
+                  subprocess.run([str(math_test)], check=True)
 
               elf_end = parse_elf64_end(raw_unstripped)
               trailing = raw_unstripped[elf_end:]
